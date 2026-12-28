@@ -1,0 +1,26 @@
+# Heavy datasets, checkpoints, archives, and raw data
+*.bld
+*.bl15t
+*.bl15t.tmp
+*.bl15
+!best_chess_gen2_s5400.bl15
+*.pgn
+*.tar.gz
+*.zip
+*.o
+*.spv
+data_raw/
+chess-self-learning-engine/
+
+# Compiled binaries & scratch
+bitloop_engine
+bitloop_train
+bitloop_train_cuda
+pgn_to_bld
+play_gui
+bld_gui
+bld_view
+bench_bitlinear
+test_*
+__pycache__/
+.venv/
