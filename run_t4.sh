@@ -53,5 +53,6 @@ echo "=== [3/3] Training 5 Epochs on GPU from chess_master_gen2_ep1.bl15t ==="
     --eval-every 1000 \
     --eval-samples 400 \
     --ar-samples 300 \
+    --fp16 \
     --best-out best_chess_gen2_t4.bl15 \
     --ckpt chess_master_gen2_t4.bl15t
