@@ -4,11 +4,23 @@ set -euo pipefail
 export PATH="/usr/local/cuda/bin:$PATH"
 export CUDA_VISIBLE_DEVICES=0
 
+REPO="NoSleep-Tri/bitloop-chess"
+TAG="data-s5400"
+
 for f in chess_train.bld chess_val.bld chess_master_gen2_ep1.bl15t; do
     if [[ ! -f "$f" ]]; then
-        echo "ERROR: missing required file '$f' in $(pwd)" >&2
-        echo "Copy or symlink chess_train.bld, chess_val.bld, chess_master_gen2_ep1.bl15t here (e.g. from /kaggle/input/<dataset>/)." >&2
-        exit 1
+        echo "=== Downloading $f from GitHub Release $TAG ==="
+        if ! curl -fSL -o "$f.part" "https://github.com/$REPO/releases/download/$TAG/$f"; then
+            rm -f "$f.part"
+            if command -v gh >/dev/null 2>&1 && [[ -n "${GH_TOKEN:-}" ]]; then
+                gh release download "$TAG" -R "$REPO" -p "$f"
+            else
+                echo "ERROR: failed to download '$f' from $REPO ($TAG). If repo is private, export GH_TOKEN or make it public." >&2
+                exit 1
+            fi
+        else
+            mv "$f.part" "$f"
+        fi
     fi
 done
 
