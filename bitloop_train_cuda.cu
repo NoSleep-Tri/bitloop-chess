@@ -9,6 +9,7 @@
 #include "bl_lang.hpp"
 
 #include <cublas_v2.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -88,6 +89,13 @@ __global__ void k_embed_bwd(const uint16_t* in_toks, const float* dx,
         atomicAdd(&rank_g[static_cast<size_t>(t >> 3) * D + d], g);
         atomicAdd(&file_g[static_cast<size_t>(t & 7) * D + d], g);
     }
+}
+
+__global__ void k_f32_to_f16(const float* src, __half* dst, int64_t n) {
+    int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float v = fminf(65504.0f, fmaxf(-65504.0f, src[i]));
+    dst[i] = __float2half_rn(v);
 }
 
 __global__ void k_abs_sum(const float* w, int64_t n, double* out) {
@@ -332,15 +340,20 @@ template <int32_t HD>
 __global__ void k_gla_fwd_col(const float* q, const float* k, const float* v, const float* alpha,
                               const float* S_init, int32_t S_init_stride_b, int32_t S_init_off,
                               float* S_hist, float* attn_out,
+                              const int32_t* r_thinks, int32_t r_idx,
                               int32_t B, int32_t T, int32_t H, float inv_sqrt_hd) {
     int32_t bh = blockIdx.x;
     if (bh >= B * H) return;
     int32_t b = bh / H, h = bh % H;
     int32_t j = threadIdx.x;
     if (j >= HD) return;
+    const int32_t D = H * HD;
+    if (r_thinks && r_idx >= r_thinks[b]) {
+        for (int32_t t = 0; t < T; ++t) attn_out[static_cast<size_t>(b * T + t) * D + h * HD + j] = 0.0f;
+        return;
+    }
 
     float r_S[HD];
-    const int32_t D = H * HD;
     const size_t hd2 = static_cast<size_t>(HD) * HD;
     const size_t s_per_b = static_cast<size_t>(T + 1) * H * hd2;
     float* s_b = S_hist + static_cast<size_t>(b) * s_per_b;
@@ -390,6 +403,7 @@ __global__ void k_gla_bwd_col(const float* q, const float* k, const float* v, co
                               const float* S_hist, const float* d_attn,
                               const float* dS_final, float* dS_init_out,
                               float* dq, float* dk, float* dv, float* dalpha,
+                              const int32_t* r_thinks, int32_t r_idx,
                               int32_t B, int32_t T, int32_t H, float inv_sqrt_hd) {
     constexpr int32_t NWARPS = (HD + 31) / 32;
     int32_t bh = blockIdx.x;
@@ -397,6 +411,16 @@ __global__ void k_gla_bwd_col(const float* q, const float* k, const float* v, co
     int32_t b = bh / H, h = bh % H;
     int32_t j = threadIdx.x;
     bool active = (j < HD);
+    const int32_t D = H * HD;
+    if (r_thinks && r_idx >= r_thinks[b]) {
+        if (active) {
+            for (int32_t t = 0; t < T; ++t) {
+                size_t off = static_cast<size_t>(b * T + t) * D + h * HD;
+                dq[off + j] = 0.0f; dk[off + j] = 0.0f; dv[off + j] = 0.0f; dalpha[off + j] = 0.0f;
+            }
+        }
+        return;
+    }
     int32_t wid = j >> 5;
     int32_t lane = j & 31;
 
@@ -404,7 +428,6 @@ __global__ void k_gla_bwd_col(const float* q, const float* k, const float* v, co
     __shared__ float s_wq[NWARPS * HD], s_wk[NWARPS * HD], s_wa[NWARPS * HD];
 
     float r_dS[HD];
-    const int32_t D = H * HD;
     const size_t hd2 = static_cast<size_t>(HD) * HD;
     const size_t s_per_b = static_cast<size_t>(T + 1) * H * hd2;
     const float* s_b = S_hist + static_cast<size_t>(b) * s_per_b;
@@ -480,11 +503,12 @@ __global__ void k_gla_bwd_col(const float* q, const float* k, const float* v, co
 static void launch_gla_fwd(const float* q, const float* k, const float* v, const float* alpha,
                            const float* S_init, int32_t s_stride, int32_t s_off,
                            float* S_hist, float* attn_out,
+                           const int32_t* r_thinks, int32_t r_idx,
                            int32_t B, int32_t T, int32_t H, int32_t Hd, float inv_sqrt_hd) {
-    if (Hd == 64) k_gla_fwd_col<64><<<B * H, 64>>>(q, k, v, alpha, S_init, s_stride, s_off, S_hist, attn_out, B, T, H, inv_sqrt_hd);
-    else if (Hd == 32) k_gla_fwd_col<32><<<B * H, 32>>>(q, k, v, alpha, S_init, s_stride, s_off, S_hist, attn_out, B, T, H, inv_sqrt_hd);
-    else if (Hd == 16) k_gla_fwd_col<16><<<B * H, 16>>>(q, k, v, alpha, S_init, s_stride, s_off, S_hist, attn_out, B, T, H, inv_sqrt_hd);
-    else if (Hd == 8) k_gla_fwd_col<8><<<B * H, 8>>>(q, k, v, alpha, S_init, s_stride, s_off, S_hist, attn_out, B, T, H, inv_sqrt_hd);
+    if (Hd == 64) k_gla_fwd_col<64><<<B * H, 64>>>(q, k, v, alpha, S_init, s_stride, s_off, S_hist, attn_out, r_thinks, r_idx, B, T, H, inv_sqrt_hd);
+    else if (Hd == 32) k_gla_fwd_col<32><<<B * H, 32>>>(q, k, v, alpha, S_init, s_stride, s_off, S_hist, attn_out, r_thinks, r_idx, B, T, H, inv_sqrt_hd);
+    else if (Hd == 16) k_gla_fwd_col<16><<<B * H, 16>>>(q, k, v, alpha, S_init, s_stride, s_off, S_hist, attn_out, r_thinks, r_idx, B, T, H, inv_sqrt_hd);
+    else if (Hd == 8) k_gla_fwd_col<8><<<B * H, 8>>>(q, k, v, alpha, S_init, s_stride, s_off, S_hist, attn_out, r_thinks, r_idx, B, T, H, inv_sqrt_hd);
     else { std::cerr << "Unsupported GLA head_dim=" << Hd << "\n"; std::exit(1); }
 }
 
@@ -492,11 +516,12 @@ static void launch_gla_bwd(const float* q, const float* k, const float* v, const
                            const float* S_hist, const float* d_attn,
                            const float* dS_final, float* dS_init_out,
                            float* dq, float* dk, float* dv, float* dalpha,
+                           const int32_t* r_thinks, int32_t r_idx,
                            int32_t B, int32_t T, int32_t H, int32_t Hd, float inv_sqrt_hd) {
-    if (Hd == 64) k_gla_bwd_col<64><<<B * H, 64>>>(q, k, v, alpha, S_hist, d_attn, dS_final, dS_init_out, dq, dk, dv, dalpha, B, T, H, inv_sqrt_hd);
-    else if (Hd == 32) k_gla_bwd_col<32><<<B * H, 32>>>(q, k, v, alpha, S_hist, d_attn, dS_final, dS_init_out, dq, dk, dv, dalpha, B, T, H, inv_sqrt_hd);
-    else if (Hd == 16) k_gla_bwd_col<16><<<B * H, 32>>>(q, k, v, alpha, S_hist, d_attn, dS_final, dS_init_out, dq, dk, dv, dalpha, B, T, H, inv_sqrt_hd);
-    else if (Hd == 8) k_gla_bwd_col<8><<<B * H, 32>>>(q, k, v, alpha, S_hist, d_attn, dS_final, dS_init_out, dq, dk, dv, dalpha, B, T, H, inv_sqrt_hd);
+    if (Hd == 64) k_gla_bwd_col<64><<<B * H, 64>>>(q, k, v, alpha, S_hist, d_attn, dS_final, dS_init_out, dq, dk, dv, dalpha, r_thinks, r_idx, B, T, H, inv_sqrt_hd);
+    else if (Hd == 32) k_gla_bwd_col<32><<<B * H, 32>>>(q, k, v, alpha, S_hist, d_attn, dS_final, dS_init_out, dq, dk, dv, dalpha, r_thinks, r_idx, B, T, H, inv_sqrt_hd);
+    else if (Hd == 16) k_gla_bwd_col<16><<<B * H, 32>>>(q, k, v, alpha, S_hist, d_attn, dS_final, dS_init_out, dq, dk, dv, dalpha, r_thinks, r_idx, B, T, H, inv_sqrt_hd);
+    else if (Hd == 8) k_gla_bwd_col<8><<<B * H, 32>>>(q, k, v, alpha, S_hist, d_attn, dS_final, dS_init_out, dq, dk, dv, dalpha, r_thinks, r_idx, B, T, H, inv_sqrt_hd);
     else { std::cerr << "Unsupported GLA head_dim=" << Hd << "\n"; std::exit(1); }
 }
 
@@ -504,6 +529,7 @@ static void launch_gla_bwd(const float* q, const float* k, const float* v, const
 __global__ void k_gqa_fwd(const float* q_rope, const float* k_rope, const float* v,
                           const float* k_prefix, const float* v_prefix,
                           float* probs, float* attn_out,
+                          const int32_t* r_thinks, int32_t r_idx,
                           int32_t B, int32_t T, int32_t H, int32_t n_kv_heads, int32_t Hd,
                           int32_t prefix_len, int32_t window_size, int32_t bidir_prefix,
                           float inv_sqrt_hd) {
@@ -513,14 +539,20 @@ __global__ void k_gqa_fwd(const float* q_rope, const float* k_rope, const float*
     int32_t bh = bht / T;
     int32_t h = bh % H;
     int32_t b = bh / H;
+    int32_t D = H * Hd;
+    int32_t row = b * T + t;
+    if (r_thinks && r_idx >= r_thinks[b]) {
+        float* oh = attn_out + static_cast<size_t>(row) * D + h * Hd;
+        for (int32_t d = threadIdx.x; d < Hd; d += blockDim.x) oh[d] = 0.0f;
+        return;
+    }
     int32_t kv_mul = H / n_kv_heads;
     int32_t kvh = h / kv_mul;
-    int32_t D = H * Hd, kv_dim = n_kv_heads * Hd;
+    int32_t kv_dim = n_kv_heads * Hd;
     int32_t W = prefix_len + T;
     int32_t abs_t = prefix_len + t;
     int32_t j_end = (bidir_prefix > 0 && abs_t < bidir_prefix) ? min(W - 1, bidir_prefix - 1) : abs_t;
     int32_t j0 = max(0, j_end - window_size + 1);
-    int32_t row = b * T + t;
 
     extern __shared__ float sh[];
     float* scores = sh;       // [W]
@@ -580,39 +612,44 @@ __global__ void k_gqa_fwd(const float* q_rope, const float* k_rope, const float*
     }
 }
 
-__global__ void k_gqa_bwd(const float* q_rope, const float* k_rope, const float* v,
-                          const float* k_prefix, const float* v_prefix,
-                          const float* probs, const float* d_attn,
-                          float* dq_rope, float* dk_rope, float* dv,
-                          float* dk_prefix_out, float* dv_prefix_out,
-                          int32_t B, int32_t T, int32_t H, int32_t n_kv_heads, int32_t Hd,
-                          int32_t prefix_len, int32_t window_size, int32_t bidir_prefix,
-                          float inv_sqrt_hd) {
+// Zero-atomic 2-pass GQA backward: Pass 1 writes dq_rope + dscores; Pass 2 accumulates dk/dv per unique (b, kvh, j).
+__global__ void k_gqa_bwd_q(const float* k_rope, const float* v,
+                            const float* k_prefix, const float* v_prefix,
+                            const float* probs, const float* d_attn,
+                            float* gqa_ds, float* dq_rope,
+                            const int32_t* r_thinks, int32_t r_idx,
+                            int32_t B, int32_t T, int32_t H, int32_t n_kv_heads, int32_t Hd,
+                            int32_t prefix_len, int32_t window_size, int32_t bidir_prefix,
+                            float inv_sqrt_hd) {
     int32_t bht = blockIdx.x;
     if (bht >= B * H * T) return;
     int32_t t = bht % T;
     int32_t bh = bht / T;
     int32_t h = bh % H;
     int32_t b = bh / H;
+    int32_t D = H * Hd;
+    int32_t row = b * T + t;
+    float* dqh = dq_rope + static_cast<size_t>(row) * D + h * Hd;
+    if (r_thinks && r_idx >= r_thinks[b]) {
+        for (int32_t i = threadIdx.x; i < Hd; i += blockDim.x) dqh[i] = 0.0f;
+        return;
+    }
     int32_t kv_mul = H / n_kv_heads;
     int32_t kvh = h / kv_mul;
-    int32_t D = H * Hd, kv_dim = n_kv_heads * Hd;
+    int32_t kv_dim = n_kv_heads * Hd;
     int32_t W = prefix_len + T;
     int32_t abs_t = prefix_len + t;
     int32_t j_end = (bidir_prefix > 0 && abs_t < bidir_prefix) ? min(W - 1, bidir_prefix - 1) : abs_t;
     int32_t j0 = max(0, j_end - window_size + 1);
-    int32_t row = b * T + t;
 
     extern __shared__ float sh[];
     float* dp = sh;       // [W]
     float* red = sh + W;  // [blockDim.x]
     const float* pr = probs + (static_cast<size_t>(row) * H + h) * W;
+    float* dsr = gqa_ds + (static_cast<size_t>(row) * H + h) * W;
     const float* doh = d_attn + static_cast<size_t>(row) * D + h * Hd;
-    const float* qh = q_rope + static_cast<size_t>(row) * D + h * Hd;
     const float* kp_b = k_prefix ? (k_prefix + static_cast<size_t>(b) * prefix_len * kv_dim) : nullptr;
     const float* vp_b = v_prefix ? (v_prefix + static_cast<size_t>(b) * prefix_len * kv_dim) : nullptr;
-    float* dkp_b = dk_prefix_out ? (dk_prefix_out + static_cast<size_t>(b) * prefix_len * kv_dim) : nullptr;
-    float* dvp_b = dv_prefix_out ? (dv_prefix_out + static_cast<size_t>(b) * prefix_len * kv_dim) : nullptr;
 
     float local_dot = 0.0f;
     for (int32_t j = j0 + threadIdx.x; j <= j_end; j += blockDim.x) {
@@ -633,26 +670,76 @@ __global__ void k_gqa_bwd(const float* q_rope, const float* k_rope, const float*
     float dot_p_dp = red[0];
     __syncthreads();
 
-    float* dqh = dq_rope + static_cast<size_t>(row) * D + h * Hd;
+    for (int32_t j = j0 + threadIdx.x; j <= j_end; j += blockDim.x) {
+        float ds = pr[j] * (dp[j] - dot_p_dp) * inv_sqrt_hd;
+        dp[j] = ds;
+        dsr[j] = ds;
+    }
+    __syncthreads();
+
     for (int32_t i = threadIdx.x; i < Hd; i += blockDim.x) {
         float dq_acc = 0.0f;
         for (int32_t j = j0; j <= j_end; ++j) {
-            float pj = pr[j];
-            float ds = pj * (dp[j] - dot_p_dp) * inv_sqrt_hd;
             const float* kj = (j < prefix_len)
                                   ? (kp_b + static_cast<size_t>(j) * kv_dim + kvh * Hd)
                                   : (k_rope + static_cast<size_t>(b * T + (j - prefix_len)) * kv_dim + kvh * Hd);
-            dq_acc += ds * kj[i];
-            float* dkj = (j < prefix_len)
-                             ? (dkp_b + static_cast<size_t>(j) * kv_dim + kvh * Hd)
-                             : (dk_rope + static_cast<size_t>(b * T + (j - prefix_len)) * kv_dim + kvh * Hd);
-            float* dvj = (j < prefix_len)
-                             ? (dvp_b + static_cast<size_t>(j) * kv_dim + kvh * Hd)
-                             : (dv + static_cast<size_t>(b * T + (j - prefix_len)) * kv_dim + kvh * Hd);
-            atomicAdd(&dkj[i], ds * qh[i]);
-            atomicAdd(&dvj[i], pj * doh[i]);
+            dq_acc += dp[j] * kj[i];
         }
         dqh[i] = dq_acc;
+    }
+}
+
+__global__ void k_gqa_bwd_kv(const float* q_rope, const float* probs, const float* gqa_ds, const float* d_attn,
+                             float* dk_rope, float* dv, float* dk_prefix_out, float* dv_prefix_out,
+                             const int32_t* r_thinks, int32_t r_idx,
+                             int32_t B, int32_t T, int32_t H, int32_t n_kv_heads, int32_t Hd,
+                             int32_t prefix_len, int32_t window_size, int32_t bidir_prefix) {
+    int32_t W = prefix_len + T;
+    int32_t bkj = blockIdx.x;
+    if (bkj >= B * n_kv_heads * W) return;
+    int32_t j = bkj % W;
+    int32_t bk = bkj / W;
+    int32_t kvh = bk % n_kv_heads;
+    int32_t b = bk / n_kv_heads;
+    int32_t i = threadIdx.x;
+    if (i >= Hd) return;
+    int32_t kv_dim = n_kv_heads * Hd;
+
+    if (r_thinks && r_idx >= r_thinks[b]) {
+        if (j >= prefix_len) {
+            size_t o = static_cast<size_t>(b * T + (j - prefix_len)) * kv_dim + kvh * Hd + i;
+            dk_rope[o] = 0.0f;
+            dv[o] = 0.0f;
+        }
+        return;
+    }
+
+    int32_t kv_mul = H / n_kv_heads;
+    int32_t D = H * Hd;
+    int32_t h0 = kvh * kv_mul;
+    float dk_acc = 0.0f, dv_acc = 0.0f;
+    for (int32_t t = 0; t < T; ++t) {
+        int32_t abs_t = prefix_len + t;
+        int32_t j_end = (bidir_prefix > 0 && abs_t < bidir_prefix) ? min(W - 1, bidir_prefix - 1) : abs_t;
+        int32_t j0 = max(0, j_end - window_size + 1);
+        if (j < j0 || j > j_end) continue;
+        int32_t row = b * T + t;
+        for (int32_t gh = 0; gh < kv_mul; ++gh) {
+            int32_t h = h0 + gh;
+            size_t p_idx = (static_cast<size_t>(row) * H + h) * W + j;
+            size_t q_idx = static_cast<size_t>(row) * D + h * Hd + i;
+            dk_acc += gqa_ds[p_idx] * q_rope[q_idx];
+            dv_acc += probs[p_idx] * d_attn[q_idx];
+        }
+    }
+    if (j < prefix_len) {
+        size_t o = (static_cast<size_t>(b) * prefix_len + j) * kv_dim + kvh * Hd + i;
+        dk_prefix_out[o] += dk_acc;
+        dv_prefix_out[o] += dv_acc;
+    } else {
+        size_t o = static_cast<size_t>(b * T + (j - prefix_len)) * kv_dim + kvh * Hd + i;
+        dk_rope[o] = dk_acc;
+        dv[o] = dv_acc;
     }
 }
 
@@ -856,6 +943,23 @@ static inline int32_t grid_for(int64_t n, int32_t blk = 256) {
     return static_cast<int32_t>((n + blk - 1) / blk);
 }
 
+struct StepProf {
+    bool active = false;
+    float ste = 0, gla_f = 0, gla_b = 0, gqa_f = 0, gqa_b = 0, gemm = 0, norm = 0, ce = 0, adam = 0;
+    cudaEvent_t e0 = nullptr, e1 = nullptr;
+    void init() { CUDA_CHECK(cudaEventCreate(&e0)); CUDA_CHECK(cudaEventCreate(&e1)); }
+    void destroy() { if (e0) cudaEventDestroy(e0); if (e1) cudaEventDestroy(e1); e0 = e1 = nullptr; }
+    void start() { if (active) CUDA_CHECK(cudaEventRecord(e0, 0)); }
+    void stop(float& acc) {
+        if (!active) return;
+        CUDA_CHECK(cudaEventRecord(e1, 0));
+        CUDA_CHECK(cudaEventSynchronize(e1));
+        float ms = 0.0f;
+        CUDA_CHECK(cudaEventElapsedTime(&ms, e0, e1));
+        acc += ms;
+    }
+};
+
 static inline void gemm_row_major(cublasHandle_t cublas,
                                   int32_t M, int32_t N, int32_t K,
                                   const float* A, bool transA,
@@ -868,6 +972,23 @@ static inline void gemm_row_major(cublasHandle_t cublas,
     int32_t ldb = transB ? K : N;
     int32_t lda = transA ? M : K;
     CUBLAS_CHECK(cublasSgemm(cublas, op_b, op_a, N, M, K, &alpha, B, ldb, A, lda, &beta, C, N));
+}
+
+static inline void gemm_rm_f16(cublasHandle_t cublas,
+                               int32_t M, int32_t N, int32_t K,
+                               const __half* A, bool transA,
+                               const __half* B, bool transB,
+                               float* C, float beta) {
+    const float alpha = 1.0f;
+    cublasOperation_t op_b = transB ? CUBLAS_OP_T : CUBLAS_OP_N;
+    cublasOperation_t op_a = transA ? CUBLAS_OP_T : CUBLAS_OP_N;
+    int32_t ldb = transB ? K : N;
+    int32_t lda = transA ? M : K;
+    CUBLAS_CHECK(cublasGemmEx(cublas, op_b, op_a, N, M, K, &alpha,
+                              B, CUDA_R_16F, ldb,
+                              A, CUDA_R_16F, lda,
+                              &beta, C, CUDA_R_32F, N,
+                              CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
 }
 
 struct DevParam {
@@ -939,28 +1060,33 @@ struct DevLinear {
     int32_t in_dim = 0, out_dim = 0;
     DevParam weight;
     float* w_eff = nullptr;
+    __half* w_eff_f16 = nullptr;
 
     void init(int32_t in_d, int32_t out_d, std::mt19937& rng) {
         in_dim = in_d;
         out_dim = out_d;
         weight.init(static_cast<size_t>(out_d) * in_d, 1.0f / std::sqrt(static_cast<float>(in_d)), rng, true);
         if (w_eff) cudaFree(w_eff);
+        if (w_eff_f16) cudaFree(w_eff_f16);
         CUDA_CHECK(cudaMalloc(&w_eff, weight.n * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&w_eff_f16, weight.n * sizeof(__half)));
     }
 
     void free_dev() {
         weight.free_dev();
         if (w_eff) { cudaFree(w_eff); w_eff = nullptr; }
+        if (w_eff_f16) { cudaFree(w_eff_f16); w_eff_f16 = nullptr; }
     }
 
-    void refresh_ste(bool use_ste, double* d_abs_sum) {
+    void refresh_ste(bool use_ste, double* d_abs_sum, bool use_fp16) {
+        int64_t n = static_cast<int64_t>(weight.n);
         if (use_ste) {
-            int64_t n = static_cast<int64_t>(weight.n);
             k_abs_sum<<<std::min(64, grid_for(n)), 256>>>(weight.w, n, d_abs_sum);
             k_apply_w_ste<<<std::min(256, grid_for(n)), 256>>>(weight.w, w_eff, n, d_abs_sum);
         } else {
             CUDA_CHECK(cudaMemcpyAsync(w_eff, weight.w, weight.n * sizeof(float), cudaMemcpyDeviceToDevice, 0));
         }
+        if (use_fp16) k_f32_to_f16<<<grid_for(n), 256>>>(w_eff, w_eff_f16, n);
     }
 
     void write_packed(std::ostream& os, const std::vector<float>& src_w) const {
@@ -1078,6 +1204,8 @@ struct DevScratch {
     float *dxa = nullptr, *dxa_tmp = nullptr, *dxb_state = nullptr, *dxb_blk = nullptr, *dxb_tmp = nullptr, *dinj = nullptr;
     float *dq = nullptr, *dk = nullptr, *dv = nullptr, *dalpha = nullptr, *dq_rope = nullptr, *d_attn = nullptr;
     float *d_xn1 = nullptr, *d_xn2 = nullptr, *d_fact = nullptr, *d_fgate = nullptr, *d_fup = nullptr, *dx_mid = nullptr;
+    float *gqa_ds = nullptr;
+    __half *fp16_a = nullptr, *fp16_b = nullptr;
     float *h_rows_buf = nullptr, *logits = nullptr, *dlogits = nullptr, *dh_rows_buf = nullptr;
     float *mtp_in = nullptr, *mtp_xe = nullptr, *mtp_out = nullptr, *mtp_d_out = nullptr, *mtp_d_in = nullptr, *d_last_h = nullptr;
     float *d_loss = nullptr;
@@ -1113,6 +1241,11 @@ struct DevScratch {
         mal(&dxa, BTaD); mal(&dxa_tmp, BTaD); mal(&dxb_state, BTbD); mal(&dxb_blk, BTbD); mal(&dxb_tmp, BTbD); mal(&dinj, BTD);
         mal(&dq, BTD); mal(&dk, BTD); mal(&dv, BTD); mal(&dalpha, BTD); mal(&dq_rope, BTD); mal(&d_attn, BTD);
         mal(&d_xn1, BTD); mal(&d_xn2, BTD); mal(&d_fact, BTF); mal(&d_fgate, BTF); mal(&d_fup, BTF); mal(&dx_mid, BTD);
+        size_t gqa_ds_sz = static_cast<size_t>(B) * H * std::max<size_t>(static_cast<size_t>(Ta) * Ta, static_cast<size_t>(Tb) * (Ta + Tb));
+        mal(&gqa_ds, gqa_ds_sz);
+        size_t fp16_cap = std::max<size_t>(std::max(BTF, BTD), std::max(Rmax * V, static_cast<size_t>(V) * D));
+        CUDA_CHECK(cudaMalloc(&fp16_a, fp16_cap * sizeof(__half)));
+        CUDA_CHECK(cudaMalloc(&fp16_b, fp16_cap * sizeof(__half)));
         mal(&h_rows_buf, Rmax * D); mal(&logits, Rmax * V); mal(&dlogits, Rmax * V); mal(&dh_rows_buf, Rmax * D);
         mal(&mtp_in, static_cast<size_t>(B) * D); mal(&mtp_xe, static_cast<size_t>(B) * D);
         mal(&mtp_out, static_cast<size_t>(B) * D); mal(&mtp_d_out, static_cast<size_t>(B) * D);
@@ -1199,6 +1332,9 @@ struct DevScratch {
         fr(h_final); fr(inv_rms_f); fr(dh_final); fr(dx); fr(dx_tmp); fr(dxa); fr(dxa_tmp);
         fr(dxb_state); fr(dxb_blk); fr(dxb_tmp); fr(dinj); fr(dq); fr(dk); fr(dv); fr(dalpha); fr(dq_rope);
         fr(d_attn); fr(d_xn1); fr(d_xn2); fr(d_fact); fr(d_fgate); fr(d_fup); fr(dx_mid);
+        fr(gqa_ds);
+        if (fp16_a) { cudaFree(fp16_a); fp16_a = nullptr; }
+        if (fp16_b) { cudaFree(fp16_b); fp16_b = nullptr; }
         fr(h_rows_buf); fr(logits); fr(dlogits); fr(dh_rows_buf);
         fr(mtp_in); fr(mtp_xe); fr(mtp_out); fr(mtp_d_out); fr(mtp_d_in); fr(d_last_h); fr(d_loss);
         if (d_gnorm_sq) { cudaFree(d_gnorm_sq); d_gnorm_sq = nullptr; }
@@ -1232,44 +1368,86 @@ struct DevScratch {
 // ============================================================================
 // 3. Block Forward / Backward on GPU
 // ============================================================================
+static inline bool tc_ok(bool use_fp16, int32_t M, int32_t N, int32_t K) {
+    return use_fp16 && (((M | N | K) & 7) == 0);
+}
+
 static void dev_linear_fwd(cublasHandle_t cublas, const DevLinear& lp, const float* x, float* xe,
-                           int32_t M, float* y, bool use_ste) {
+                           int32_t M, float* y, bool use_ste, DevScratch& ws, bool use_fp16, StepProf* prof) {
+    if (prof) prof->start();
     if (use_ste) k_quantize_x_ste<<<M, 256>>>(x, xe, M, lp.in_dim);
-    else CUDA_CHECK(cudaMemcpy(xe, x, static_cast<size_t>(M) * lp.in_dim * sizeof(float), cudaMemcpyDeviceToDevice));
-    gemm_row_major(cublas, M, lp.out_dim, lp.in_dim, xe, false, lp.w_eff, true, y, 0.0f);
+    else CUDA_CHECK(cudaMemcpyAsync(xe, x, static_cast<size_t>(M) * lp.in_dim * sizeof(float), cudaMemcpyDeviceToDevice, 0));
+    if (prof) prof->stop(prof->norm);
+    if (prof) prof->start();
+    if (tc_ok(use_fp16, M, lp.out_dim, lp.in_dim)) {
+        int64_t ne = static_cast<int64_t>(M) * lp.in_dim;
+        k_f32_to_f16<<<grid_for(ne), 256>>>(xe, ws.fp16_a, ne);
+        gemm_rm_f16(cublas, M, lp.out_dim, lp.in_dim, ws.fp16_a, false, lp.w_eff_f16, true, y, 0.0f);
+    } else {
+        gemm_row_major(cublas, M, lp.out_dim, lp.in_dim, xe, false, lp.w_eff, true, y, 0.0f);
+    }
+    if (prof) prof->stop(prof->gemm);
 }
 
 static void dev_linear_bwd(cublasHandle_t cublas, DevLinear& lp, const float* xe, const float* dy,
-                           int32_t M, float* dx, float dx_beta) {
-    gemm_row_major(cublas, lp.out_dim, lp.in_dim, M, dy, true, xe, false, lp.weight.g, 1.0f);
-    if (dx) gemm_row_major(cublas, M, lp.in_dim, lp.out_dim, dy, false, lp.w_eff, false, dx, dx_beta);
+                           int32_t M, float* dx, float dx_beta, DevScratch& ws, bool use_fp16, StepProf* prof) {
+    if (prof) prof->start();
+    if (tc_ok(use_fp16, lp.out_dim, lp.in_dim, M)) {
+        int64_t ndy = static_cast<int64_t>(M) * lp.out_dim;
+        int64_t nxe = static_cast<int64_t>(M) * lp.in_dim;
+        k_f32_to_f16<<<grid_for(ndy), 256>>>(dy, ws.fp16_a, ndy);
+        k_f32_to_f16<<<grid_for(nxe), 256>>>(xe, ws.fp16_b, nxe);
+        gemm_rm_f16(cublas, lp.out_dim, lp.in_dim, M, ws.fp16_a, true, ws.fp16_b, false, lp.weight.g, 1.0f);
+        if (dx) gemm_rm_f16(cublas, M, lp.in_dim, lp.out_dim, ws.fp16_a, false, lp.w_eff_f16, false, dx, dx_beta);
+    } else {
+        gemm_row_major(cublas, lp.out_dim, lp.in_dim, M, dy, true, xe, false, lp.weight.g, 1.0f);
+        if (dx) gemm_row_major(cublas, M, lp.in_dim, lp.out_dim, dy, false, lp.w_eff, false, dx, dx_beta);
+    }
+    if (prof) prof->stop(prof->gemm);
 }
 
 static void dev_block_fwd(cublasHandle_t cublas, const DevBlock& blk, const ModelConfig& cfg,
                           const float* x_in, int32_t B, int32_t T, int32_t pos_offset,
                           const float* S_init, const float* k_prefix, const float* v_prefix, int32_t prefix_len,
-                          float* x_out, DevBlockCache& c, bool use_ste, int32_t bidir_prefix) {
+                          float* x_out, DevBlockCache& c, DevScratch& ws, bool use_ste, int32_t bidir_prefix,
+                          const int32_t* r_thinks, int32_t r_idx, bool use_fp16, StepProf* prof) {
     const int32_t BT = B * T, D = blk.d_model, H = blk.n_heads, Hd = blk.head_dim, kv_dim = blk.kv_dim, F = blk.d_ff;
     c.pos_offset = pos_offset;
-    CUDA_CHECK(cudaMemcpy(c.x_in, x_in, static_cast<size_t>(BT) * D * sizeof(float), cudaMemcpyDeviceToDevice));
+    CUDA_CHECK(cudaMemcpyAsync(c.x_in, x_in, static_cast<size_t>(BT) * D * sizeof(float), cudaMemcpyDeviceToDevice, 0));
+    if (prof) prof->start();
     k_rmsnorm_fwd<<<BT, 256>>>(c.x_in, blk.norm_attn.w, c.xn1, c.inv_rms1, BT, D, cfg.rms_eps);
     if (use_ste) k_quantize_x_ste<<<BT, 256>>>(c.xn1, c.xe_qkv, BT, D);
-    else CUDA_CHECK(cudaMemcpy(c.xe_qkv, c.xn1, static_cast<size_t>(BT) * D * sizeof(float), cudaMemcpyDeviceToDevice));
+    else CUDA_CHECK(cudaMemcpyAsync(c.xe_qkv, c.xn1, static_cast<size_t>(BT) * D * sizeof(float), cudaMemcpyDeviceToDevice, 0));
+    if (prof) prof->stop(prof->norm);
 
-    gemm_row_major(cublas, BT, D, D, c.xe_qkv, false, blk.w_q.w_eff, true, c.q, 0.0f);
-    gemm_row_major(cublas, BT, kv_dim, D, c.xe_qkv, false, blk.w_k.w_eff, true, c.k, 0.0f);
-    gemm_row_major(cublas, BT, kv_dim, D, c.xe_qkv, false, blk.w_v.w_eff, true, c.v, 0.0f);
+    if (prof) prof->start();
+    if (tc_ok(use_fp16, BT, kv_dim, D) && tc_ok(use_fp16, BT, D, D)) {
+        int64_t ne = static_cast<int64_t>(BT) * D;
+        k_f32_to_f16<<<grid_for(ne), 256>>>(c.xe_qkv, ws.fp16_a, ne);
+        gemm_rm_f16(cublas, BT, D, D, ws.fp16_a, false, blk.w_q.w_eff_f16, true, c.q, 0.0f);
+        gemm_rm_f16(cublas, BT, kv_dim, D, ws.fp16_a, false, blk.w_k.w_eff_f16, true, c.k, 0.0f);
+        gemm_rm_f16(cublas, BT, kv_dim, D, ws.fp16_a, false, blk.w_v.w_eff_f16, true, c.v, 0.0f);
+        if (!blk.is_gqa) gemm_rm_f16(cublas, BT, D, D, ws.fp16_a, false, blk.w_gate_alpha.w_eff_f16, true, c.alpha, 0.0f);
+    } else {
+        gemm_row_major(cublas, BT, D, D, c.xe_qkv, false, blk.w_q.w_eff, true, c.q, 0.0f);
+        gemm_row_major(cublas, BT, kv_dim, D, c.xe_qkv, false, blk.w_k.w_eff, true, c.k, 0.0f);
+        gemm_row_major(cublas, BT, kv_dim, D, c.xe_qkv, false, blk.w_v.w_eff, true, c.v, 0.0f);
+        if (!blk.is_gqa) gemm_row_major(cublas, BT, D, D, c.xe_qkv, false, blk.w_gate_alpha.w_eff, true, c.alpha, 0.0f);
+    }
+    if (prof) prof->stop(prof->gemm);
 
     const float inv_sqrt_hd = 1.0f / std::sqrt(static_cast<float>(Hd));
     if (!blk.is_gqa) {
-        gemm_row_major(cublas, BT, D, D, c.xe_qkv, false, blk.w_gate_alpha.w_eff, true, c.alpha, 0.0f);
+        if (prof) prof->start();
         size_t s_stride = (prefix_len > 0) ? (static_cast<size_t>(prefix_len + 1) * H * Hd * Hd) : 0;
         size_t s_off = (prefix_len > 0) ? (static_cast<size_t>(prefix_len) * H * Hd * Hd) : 0;
         launch_gla_fwd(c.q, c.k, c.v, c.alpha, S_init, static_cast<int32_t>(s_stride), static_cast<int32_t>(s_off),
-                       c.S_hist, c.attn_out, B, T, H, Hd, inv_sqrt_hd);
+                       c.S_hist, c.attn_out, r_thinks, r_idx, B, T, H, Hd, inv_sqrt_hd);
+        if (prof) prof->stop(prof->gla_f);
     } else {
-        CUDA_CHECK(cudaMemcpy(c.q_rope, c.q, static_cast<size_t>(BT) * D * sizeof(float), cudaMemcpyDeviceToDevice));
-        CUDA_CHECK(cudaMemcpy(c.k_rope, c.k, static_cast<size_t>(BT) * kv_dim * sizeof(float), cudaMemcpyDeviceToDevice));
+        if (prof) prof->start();
+        CUDA_CHECK(cudaMemcpyAsync(c.q_rope, c.q, static_cast<size_t>(BT) * D * sizeof(float), cudaMemcpyDeviceToDevice, 0));
+        CUDA_CHECK(cudaMemcpyAsync(c.k_rope, c.k, static_cast<size_t>(BT) * kv_dim * sizeof(float), cudaMemcpyDeviceToDevice, 0));
         int64_t np_q = static_cast<int64_t>(BT) * H * (Hd / 2);
         int64_t np_k = static_cast<int64_t>(BT) * blk.n_kv_heads * (Hd / 2);
         k_rope<<<grid_for(np_q), 256>>>(c.q_rope, B, T, H, Hd, pos_offset, cfg.rope_theta, 1.0f);
@@ -1278,18 +1456,31 @@ static void dev_block_fwd(cublasHandle_t cublas, const DevBlock& blk, const Mode
         int32_t W = prefix_len + T;
         size_t shm = static_cast<size_t>(W + blk_sz) * sizeof(float);
         k_gqa_fwd<<<B * H * T, blk_sz, shm>>>(c.q_rope, c.k_rope, c.v, k_prefix, v_prefix, c.probs, c.attn_out,
-                                              B, T, H, blk.n_kv_heads, Hd, prefix_len, cfg.window_size, bidir_prefix, inv_sqrt_hd);
+                                              r_thinks, r_idx, B, T, H, blk.n_kv_heads, Hd, prefix_len, cfg.window_size, bidir_prefix, inv_sqrt_hd);
+        if (prof) prof->stop(prof->gqa_f);
     }
-    dev_linear_fwd(cublas, blk.w_o, c.attn_out, c.xe_o, BT, c.o_proj, use_ste);
+    dev_linear_fwd(cublas, blk.w_o, c.attn_out, c.xe_o, BT, c.o_proj, use_ste, ws, use_fp16, prof);
     k_add<<<grid_for(static_cast<int64_t>(BT) * D), 256>>>(c.x_mid, c.x_in, c.o_proj, static_cast<int64_t>(BT) * D);
 
+    if (prof) prof->start();
     k_rmsnorm_fwd<<<BT, 256>>>(c.x_mid, blk.norm_ffn.w, c.xn2, c.inv_rms2, BT, D, cfg.rms_eps);
     if (use_ste) k_quantize_x_ste<<<BT, 256>>>(c.xn2, c.xe_ff, BT, D);
-    else CUDA_CHECK(cudaMemcpy(c.xe_ff, c.xn2, static_cast<size_t>(BT) * D * sizeof(float), cudaMemcpyDeviceToDevice));
-    gemm_row_major(cublas, BT, F, D, c.xe_ff, false, blk.w_ff_gate.w_eff, true, c.f_gate, 0.0f);
-    gemm_row_major(cublas, BT, F, D, c.xe_ff, false, blk.w_ff_up.w_eff, true, c.f_up, 0.0f);
+    else CUDA_CHECK(cudaMemcpyAsync(c.xe_ff, c.xn2, static_cast<size_t>(BT) * D * sizeof(float), cudaMemcpyDeviceToDevice, 0));
+    if (prof) prof->stop(prof->norm);
+
+    if (prof) prof->start();
+    if (tc_ok(use_fp16, BT, F, D)) {
+        int64_t ne = static_cast<int64_t>(BT) * D;
+        k_f32_to_f16<<<grid_for(ne), 256>>>(c.xe_ff, ws.fp16_a, ne);
+        gemm_rm_f16(cublas, BT, F, D, ws.fp16_a, false, blk.w_ff_gate.w_eff_f16, true, c.f_gate, 0.0f);
+        gemm_rm_f16(cublas, BT, F, D, ws.fp16_a, false, blk.w_ff_up.w_eff_f16, true, c.f_up, 0.0f);
+    } else {
+        gemm_row_major(cublas, BT, F, D, c.xe_ff, false, blk.w_ff_gate.w_eff, true, c.f_gate, 0.0f);
+        gemm_row_major(cublas, BT, F, D, c.xe_ff, false, blk.w_ff_up.w_eff, true, c.f_up, 0.0f);
+    }
+    if (prof) prof->stop(prof->gemm);
     k_swiglu_fwd<<<grid_for(static_cast<int64_t>(BT) * F), 256>>>(c.f_gate, c.f_up, c.f_act, static_cast<int64_t>(BT) * F);
-    dev_linear_fwd(cublas, blk.w_ff_down, c.f_act, c.xe_down, BT, c.down, use_ste);
+    dev_linear_fwd(cublas, blk.w_ff_down, c.f_act, c.xe_down, BT, c.down, use_ste, ws, use_fp16, prof);
     k_add<<<grid_for(static_cast<int64_t>(BT) * D), 256>>>(x_out, c.x_mid, c.down, static_cast<int64_t>(BT) * D);
 }
 
@@ -1299,49 +1490,59 @@ static void dev_block_bwd(cublasHandle_t cublas, DevBlock& blk, const ModelConfi
                           const float* k_prefix, const float* v_prefix,
                           float* dk_prefix_out, float* dv_prefix_out,
                           const float* dk_extra, const float* dv_extra,
-                          float* dx_in, int32_t bidir_prefix) {
+                          float* dx_in, int32_t bidir_prefix,
+                          const int32_t* r_thinks, int32_t r_idx, bool use_fp16, StepProf* prof) {
     const int32_t B = c.B, T = c.T, BT = B * T;
     const int32_t D = blk.d_model, H = blk.n_heads, Hd = blk.head_dim, kv_dim = blk.kv_dim, F = blk.d_ff;
     const size_t BTD = static_cast<size_t>(BT) * D, BTF = static_cast<size_t>(BT) * F;
 
-    CUDA_CHECK(cudaMemcpy(ws.dx_mid, dy_out, BTD * sizeof(float), cudaMemcpyDeviceToDevice));
-    dev_linear_bwd(cublas, blk.w_ff_down, c.xe_down, dy_out, BT, ws.d_fact, 0.0f);
+    CUDA_CHECK(cudaMemcpyAsync(ws.dx_mid, dy_out, BTD * sizeof(float), cudaMemcpyDeviceToDevice, 0));
+    dev_linear_bwd(cublas, blk.w_ff_down, c.xe_down, dy_out, BT, ws.d_fact, 0.0f, ws, use_fp16, prof);
     k_swiglu_bwd<<<grid_for(BTF), 256>>>(c.f_gate, c.f_up, ws.d_fact, ws.d_fgate, ws.d_fup, BTF);
-    dev_linear_bwd(cublas, blk.w_ff_gate, c.xe_ff, ws.d_fgate, BT, ws.d_xn2, 0.0f);
-    dev_linear_bwd(cublas, blk.w_ff_up, c.xe_ff, ws.d_fup, BT, ws.d_xn2, 1.0f);
+    dev_linear_bwd(cublas, blk.w_ff_gate, c.xe_ff, ws.d_fgate, BT, ws.d_xn2, 0.0f, ws, use_fp16, prof);
+    dev_linear_bwd(cublas, blk.w_ff_up, c.xe_ff, ws.d_fup, BT, ws.d_xn2, 1.0f, ws, use_fp16, prof);
+    if (prof) prof->start();
     k_rmsnorm_bwd<<<std::min(BT, 160), 256>>>(c.x_mid, blk.norm_ffn.w, c.inv_rms2, ws.d_xn2, blk.norm_ffn.g, ws.dx_mid, BT, D);
+    if (prof) prof->stop(prof->norm);
 
-    dev_linear_bwd(cublas, blk.w_o, c.xe_o, ws.dx_mid, BT, ws.d_attn, 0.0f);
+    dev_linear_bwd(cublas, blk.w_o, c.xe_o, ws.dx_mid, BT, ws.d_attn, 0.0f, ws, use_fp16, prof);
     const float inv_sqrt_hd = 1.0f / std::sqrt(static_cast<float>(Hd));
 
     if (!blk.is_gqa) {
+        if (prof) prof->start();
         launch_gla_bwd(c.q, c.k, c.v, c.alpha, c.S_hist, ws.d_attn, dS_final, dS_init_out,
-                       ws.dq, ws.dk, ws.dv, ws.dalpha, B, T, H, Hd, inv_sqrt_hd);
-        dev_linear_bwd(cublas, blk.w_q, c.xe_qkv, ws.dq, BT, ws.d_xn1, 0.0f);
-        dev_linear_bwd(cublas, blk.w_k, c.xe_qkv, ws.dk, BT, ws.d_xn1, 1.0f);
-        dev_linear_bwd(cublas, blk.w_v, c.xe_qkv, ws.dv, BT, ws.d_xn1, 1.0f);
-        dev_linear_bwd(cublas, blk.w_gate_alpha, c.xe_qkv, ws.dalpha, BT, ws.d_xn1, 1.0f);
+                       ws.dq, ws.dk, ws.dv, ws.dalpha, r_thinks, r_idx, B, T, H, Hd, inv_sqrt_hd);
+        if (prof) prof->stop(prof->gla_b);
+        dev_linear_bwd(cublas, blk.w_q, c.xe_qkv, ws.dq, BT, ws.d_xn1, 0.0f, ws, use_fp16, prof);
+        dev_linear_bwd(cublas, blk.w_k, c.xe_qkv, ws.dk, BT, ws.d_xn1, 1.0f, ws, use_fp16, prof);
+        dev_linear_bwd(cublas, blk.w_v, c.xe_qkv, ws.dv, BT, ws.d_xn1, 1.0f, ws, use_fp16, prof);
+        dev_linear_bwd(cublas, blk.w_gate_alpha, c.xe_qkv, ws.dalpha, BT, ws.d_xn1, 1.0f, ws, use_fp16, prof);
     } else {
-        CUDA_CHECK(cudaMemsetAsync(ws.dk, 0, static_cast<size_t>(BT) * kv_dim * sizeof(float), 0));
-        CUDA_CHECK(cudaMemsetAsync(ws.dv, 0, static_cast<size_t>(BT) * kv_dim * sizeof(float), 0));
+        if (prof) prof->start();
         int32_t blk_sz = 64;
         int32_t W = c.prefix_len + T;
         size_t shm = static_cast<size_t>(W + blk_sz) * sizeof(float);
-        k_gqa_bwd<<<B * H * T, blk_sz, shm>>>(c.q_rope, c.k_rope, c.v, k_prefix, v_prefix, c.probs, ws.d_attn,
-                                              ws.dq_rope, ws.dk, ws.dv, dk_prefix_out, dv_prefix_out,
-                                              B, T, H, blk.n_kv_heads, Hd, c.prefix_len, cfg.window_size, bidir_prefix, inv_sqrt_hd);
+        k_gqa_bwd_q<<<B * H * T, blk_sz, shm>>>(c.q_rope, c.v, k_prefix, v_prefix, c.probs, ws.d_attn,
+                                                ws.gqa_ds, ws.dq_rope, r_thinks, r_idx,
+                                                B, T, H, blk.n_kv_heads, Hd, c.prefix_len, cfg.window_size, bidir_prefix, inv_sqrt_hd);
+        k_gqa_bwd_kv<<<B * blk.n_kv_heads * W, Hd>>>(c.q_rope, c.probs, ws.gqa_ds, ws.d_attn,
+                                                     ws.dk, ws.dv, dk_prefix_out, dv_prefix_out, r_thinks, r_idx,
+                                                     B, T, H, blk.n_kv_heads, Hd, c.prefix_len, cfg.window_size, bidir_prefix);
         if (dk_extra) k_add_inplace<<<grid_for(static_cast<int64_t>(BT) * kv_dim), 256>>>(ws.dk, dk_extra, static_cast<int64_t>(BT) * kv_dim);
         if (dv_extra) k_add_inplace<<<grid_for(static_cast<int64_t>(BT) * kv_dim), 256>>>(ws.dv, dv_extra, static_cast<int64_t>(BT) * kv_dim);
         int64_t np_q = static_cast<int64_t>(BT) * H * (Hd / 2);
         int64_t np_k = static_cast<int64_t>(BT) * blk.n_kv_heads * (Hd / 2);
         k_rope<<<grid_for(np_q), 256>>>(ws.dq_rope, B, T, H, Hd, c.pos_offset, cfg.rope_theta, -1.0f);
         k_rope<<<grid_for(np_k), 256>>>(ws.dk, B, T, blk.n_kv_heads, Hd, c.pos_offset, cfg.rope_theta, -1.0f);
-        dev_linear_bwd(cublas, blk.w_q, c.xe_qkv, ws.dq_rope, BT, ws.d_xn1, 0.0f);
-        dev_linear_bwd(cublas, blk.w_k, c.xe_qkv, ws.dk, BT, ws.d_xn1, 1.0f);
-        dev_linear_bwd(cublas, blk.w_v, c.xe_qkv, ws.dv, BT, ws.d_xn1, 1.0f);
+        if (prof) prof->stop(prof->gqa_b);
+        dev_linear_bwd(cublas, blk.w_q, c.xe_qkv, ws.dq_rope, BT, ws.d_xn1, 0.0f, ws, use_fp16, prof);
+        dev_linear_bwd(cublas, blk.w_k, c.xe_qkv, ws.dk, BT, ws.d_xn1, 1.0f, ws, use_fp16, prof);
+        dev_linear_bwd(cublas, blk.w_v, c.xe_qkv, ws.dv, BT, ws.d_xn1, 1.0f, ws, use_fp16, prof);
     }
-    CUDA_CHECK(cudaMemcpy(dx_in, ws.dx_mid, BTD * sizeof(float), cudaMemcpyDeviceToDevice));
+    CUDA_CHECK(cudaMemcpyAsync(dx_in, ws.dx_mid, BTD * sizeof(float), cudaMemcpyDeviceToDevice, 0));
+    if (prof) prof->start();
     k_rmsnorm_bwd<<<std::min(BT, 160), 256>>>(c.x_in, blk.norm_attn.w, c.inv_rms1, ws.d_xn1, blk.norm_attn.g, dx_in, BT, D);
+    if (prof) prof->stop(prof->norm);
 }
 
 // ============================================================================
@@ -1382,6 +1583,7 @@ struct DevModel {
     DevParam final_norm;
     std::vector<DevLinear> mtp_adapters;
     double* d_ste_sums = nullptr;
+    __half* embed_f16 = nullptr;
 
     void init(const ModelConfig& c, uint32_t seed = 42, bool gen2 = true) {
         free_all();
@@ -1402,10 +1604,12 @@ struct DevModel {
         mtp_adapters.resize(cfg.mtp_heads);
         for (int32_t m = 0; m < cfg.mtp_heads; ++m) mtp_adapters[m].init(cfg.d_model, cfg.d_model, rng);
         CUDA_CHECK(cudaMalloc(&d_ste_sums, std::max<size_t>(1, all_linears().size()) * sizeof(double)));
+        CUDA_CHECK(cudaMalloc(&embed_f16, embed.n * sizeof(__half)));
     }
 
     void free_all() {
         if (d_ste_sums) { cudaFree(d_ste_sums); d_ste_sums = nullptr; }
+        if (embed_f16) { cudaFree(embed_f16); embed_f16 = nullptr; }
         embed.free_dev(); rank_emb.free_dev(); file_emb.free_dev();
         for (auto& b : prelude) b.free_dev();
         prelude.clear();
@@ -1443,14 +1647,15 @@ struct DevModel {
     }
 
     void zero_grads() { for (auto* p : all_params()) p->zero_grad(); }
-    void refresh_ste(bool use_ste) {
+    void refresh_ste(bool use_ste, bool use_fp16 = false) {
         auto ls = all_linears();
         if (!use_ste) {
-            for (auto* l : ls) l->refresh_ste(false, nullptr);
-            return;
+            for (auto* l : ls) l->refresh_ste(false, nullptr, use_fp16);
+        } else {
+            CUDA_CHECK(cudaMemsetAsync(d_ste_sums, 0, ls.size() * sizeof(double), 0));
+            for (size_t i = 0; i < ls.size(); ++i) ls[i]->refresh_ste(true, d_ste_sums + i, use_fp16);
         }
-        CUDA_CHECK(cudaMemsetAsync(d_ste_sums, 0, ls.size() * sizeof(double), 0));
-        for (size_t i = 0; i < ls.size(); ++i) ls[i]->refresh_ste(true, d_ste_sums + i);
+        if (use_fp16) k_f32_to_f16<<<grid_for(static_cast<int64_t>(embed.n)), 256>>>(embed.w, embed_f16, static_cast<int64_t>(embed.n));
     }
     void pull_all(bool pull_opt, bool pull_ema) { for (auto* p : all_params()) p->pull_from_dev(pull_opt, pull_ema); }
 
@@ -1550,7 +1755,8 @@ static float forward_backward_batch_gpu(cublasHandle_t cublas, DevModel& model, 
                                         const std::vector<int32_t>& r_thinks,
                                         int32_t seq_len, int32_t out_start, int32_t out_end,
                                         int32_t pv_pos, int32_t move_tgt_idx,
-                                        bool use_ste, float label_smooth, int32_t bidir_prefix) {
+                                        bool use_ste, float label_smooth, int32_t bidir_prefix,
+                                        bool use_fp16 = false, StepProf* prof = nullptr) {
     const int32_t B = static_cast<int32_t>(tok_ptrs.size());
     const auto& cfg = model.cfg;
     const int32_t T = ws.T, Ta = ws.Ta, Tb = ws.Tb, Ra = ws.Ra, max_Rb = ws.max_Rb;
@@ -1617,11 +1823,11 @@ static float forward_backward_batch_gpu(cublasHandle_t cublas, DevModel& model, 
     k_embed_fwd<<<grid_for(BTD), 256>>>(ws.d_in_toks, model.embed.w, model.rank_emb.w, model.file_emb.w,
                                         ws.x, B, T, D, V, model.is_gen2 ? 1 : 0);
     for (int32_t i = 0; i < cfg.prelude_layers; ++i) {
-        dev_block_fwd(cublas, model.prelude[i], cfg, ws.x, B, T, 0, nullptr, nullptr, nullptr, 0, ws.dx_tmp, ws.pre_c[i], use_ste, bp);
+        dev_block_fwd(cublas, model.prelude[i], cfg, ws.x, B, T, 0, nullptr, nullptr, nullptr, 0, ws.dx_tmp, ws.pre_c[i], ws, use_ste, bp, nullptr, 0, use_fp16, prof);
         std::swap(ws.x, ws.dx_tmp);
     }
-    CUDA_CHECK(cudaMemcpy(ws.e_anchor, ws.x, static_cast<size_t>(BTD) * sizeof(float), cudaMemcpyDeviceToDevice));
-    dev_linear_fwd(cublas, model.w_inject, ws.e_anchor, ws.xe_inj, BT, ws.inj, use_ste);
+    CUDA_CHECK(cudaMemcpyAsync(ws.e_anchor, ws.x, static_cast<size_t>(BTD) * sizeof(float), cudaMemcpyDeviceToDevice, 0));
+    dev_linear_fwd(cublas, model.w_inject, ws.e_anchor, ws.xe_inj, BT, ws.inj, use_ste, ws, use_fp16, prof);
 
     // 3. Phase A [B, Ta, D] at fixed Ra
     const int32_t TaD = Ta * D, TbD = Tb * D;
@@ -1629,7 +1835,7 @@ static float forward_backward_batch_gpu(cublasHandle_t cublas, DevModel& model, 
     for (int32_t r = 0; r < Ra; ++r) {
         k_add_slice_2d_scaled<<<grid_for(static_cast<int64_t>(B) * TaD), 256>>>(ws.xa_buf, TaD, 0, ws.inj, T * D, 0, B, TaD, scale_a);
         for (int32_t i = 0; i < cfg.core_layers; ++i) {
-            dev_block_fwd(cublas, model.core[i], cfg, ws.xa_buf, B, Ta, 0, nullptr, nullptr, nullptr, 0, ws.xa_tmp, ws.core_a_c[r][i], use_ste, bp);
+            dev_block_fwd(cublas, model.core[i], cfg, ws.xa_buf, B, Ta, 0, nullptr, nullptr, nullptr, 0, ws.xa_tmp, ws.core_a_c[r][i], ws, use_ste, bp, nullptr, 0, use_fp16, prof);
             std::swap(ws.xa_buf, ws.xa_tmp);
         }
     }
@@ -1646,7 +1852,7 @@ static float forward_backward_batch_gpu(cublasHandle_t cublas, DevModel& model, 
                 const float* si = model.core[i].is_gqa ? nullptr : pc.S_hist;
                 const float* kp = model.core[i].is_gqa ? pc.k_rope : nullptr;
                 const float* vp = model.core[i].is_gqa ? pc.v : nullptr;
-                dev_block_fwd(cublas, model.core[i], cfg, ws.xb_in, B, Tb, Ta, si, kp, vp, Ta, ws.xb_tmp, ws.core_b_c[r][i], use_ste, bp);
+                dev_block_fwd(cublas, model.core[i], cfg, ws.xb_in, B, Tb, Ta, si, kp, vp, Ta, ws.xb_tmp, ws.core_b_c[r][i], ws, use_ste, bp, ws.d_r_thinks, r, use_fp16, prof);
                 std::swap(ws.xb_in, ws.xb_tmp);
             }
             k_phaseb_commit_fwd<<<grid_for(static_cast<int64_t>(B) * TbD), 256>>>(ws.xb_state, ws.xb_in, ws.d_r_thinks, r, B, TbD);
@@ -1656,13 +1862,16 @@ static float forward_backward_batch_gpu(cublasHandle_t cublas, DevModel& model, 
 
     // 5. Coda + Final Norm
     for (int32_t i = 0; i < cfg.coda_layers; ++i) {
-        dev_block_fwd(cublas, model.coda[i], cfg, ws.x, B, T, 0, nullptr, nullptr, nullptr, 0, ws.dx_tmp, ws.coda_c[i], use_ste, bp);
+        dev_block_fwd(cublas, model.coda[i], cfg, ws.x, B, T, 0, nullptr, nullptr, nullptr, 0, ws.dx_tmp, ws.coda_c[i], ws, use_ste, bp, nullptr, 0, use_fp16, prof);
         std::swap(ws.x, ws.dx_tmp);
     }
+    if (prof) prof->start();
     k_rmsnorm_fwd<<<BT, 256>>>(ws.x, model.final_norm.w, ws.h_final, ws.inv_rms_f, BT, D, cfg.rms_eps);
+    if (prof) prof->stop(prof->norm);
     CUDA_CHECK(cudaMemsetAsync(ws.dh_final, 0, static_cast<size_t>(BTD) * sizeof(float), 0));
 
     // 6. Masked CE (root moves) + Unmasked batched lm_head CE
+    if (prof) prof->start();
     if (mk_n > 0) {
         int32_t R = mk_n;
         CUDA_CHECK(cudaMemcpyAsync(ws.d_mk_rows, ws.h_mk_rows, R * sizeof(int32_t), cudaMemcpyHostToDevice, 0));
@@ -1681,10 +1890,21 @@ static float forward_backward_batch_gpu(cublasHandle_t cublas, DevModel& model, 
         CUDA_CHECK(cudaMemcpyAsync(ws.d_um_wts, ws.h_um_wts, R * sizeof(float), cudaMemcpyHostToDevice, 0));
         CUDA_CHECK(cudaMemcpyAsync(ws.d_um_lss, ws.h_um_lss, R * sizeof(float), cudaMemcpyHostToDevice, 0));
         k_gather_rows<<<grid_for(static_cast<int64_t>(R) * D), 256>>>(ws.h_final, ws.d_um_rows, ws.h_rows_buf, R, D);
-        gemm_row_major(cublas, R, V, D, ws.h_rows_buf, false, model.embed.w, true, ws.logits, 0.0f);
-        k_ce_full_bwd<<<R, 256>>>(ws.logits, ws.d_um_tgts, ws.d_um_wts, ws.d_um_lss, ws.dlogits, ws.d_loss, R, V);
-        gemm_row_major(cublas, R, D, V, ws.dlogits, false, model.embed.w, false, ws.dh_rows_buf, 0.0f);
-        gemm_row_major(cublas, V, D, R, ws.dlogits, true, ws.h_rows_buf, false, model.embed.g, 1.0f);
+        if (tc_ok(use_fp16, R, V, D)) {
+            int64_t nh = static_cast<int64_t>(R) * D;
+            k_f32_to_f16<<<grid_for(nh), 256>>>(ws.h_rows_buf, ws.fp16_b, nh);
+            gemm_rm_f16(cublas, R, V, D, ws.fp16_b, false, model.embed_f16, true, ws.logits, 0.0f);
+            k_ce_full_bwd<<<R, 256>>>(ws.logits, ws.d_um_tgts, ws.d_um_wts, ws.d_um_lss, ws.dlogits, ws.d_loss, R, V);
+            int64_t ndl = static_cast<int64_t>(R) * V;
+            k_f32_to_f16<<<grid_for(ndl), 256>>>(ws.dlogits, ws.fp16_a, ndl);
+            gemm_rm_f16(cublas, R, D, V, ws.fp16_a, false, model.embed_f16, false, ws.dh_rows_buf, 0.0f);
+            gemm_rm_f16(cublas, V, D, R, ws.fp16_a, true, ws.fp16_b, false, model.embed.g, 1.0f);
+        } else {
+            gemm_row_major(cublas, R, V, D, ws.h_rows_buf, false, model.embed.w, true, ws.logits, 0.0f);
+            k_ce_full_bwd<<<R, 256>>>(ws.logits, ws.d_um_tgts, ws.d_um_wts, ws.d_um_lss, ws.dlogits, ws.d_loss, R, V);
+            gemm_row_major(cublas, R, D, V, ws.dlogits, false, model.embed.w, false, ws.dh_rows_buf, 0.0f);
+            gemm_row_major(cublas, V, D, R, ws.dlogits, true, ws.h_rows_buf, false, model.embed.g, 1.0f);
+        }
         k_scatter_add_rows<<<grid_for(static_cast<int64_t>(R) * D), 256>>>(ws.dh_final, ws.d_um_rows, ws.dh_rows_buf, R, D);
     }
 
@@ -1718,21 +1938,35 @@ static float forward_backward_batch_gpu(cublasHandle_t cublas, DevModel& model, 
             CUDA_CHECK(cudaMemcpyAsync(ws.d_mtp_wts + slot, ws.h_mtp_wts + slot, Rm * sizeof(float), cudaMemcpyHostToDevice, 0));
             CUDA_CHECK(cudaMemcpyAsync(ws.d_mtp_lss + slot, ws.h_mtp_lss + slot, Rm * sizeof(float), cudaMemcpyHostToDevice, 0));
             k_gather_rows<<<grid_for(static_cast<int64_t>(Rm) * D), 256>>>(ws.h_final, ws.d_mtp_rows + slot, ws.mtp_in, Rm, D);
-            dev_linear_fwd(cublas, model.mtp_adapters[m], ws.mtp_in, ws.mtp_xe, Rm, ws.mtp_out, use_ste);
-            gemm_row_major(cublas, Rm, V, D, ws.mtp_out, false, model.embed.w, true, ws.logits, 0.0f);
-            k_ce_full_bwd<<<Rm, 256>>>(ws.logits, ws.d_mtp_tgts + slot, ws.d_mtp_wts + slot, ws.d_mtp_lss + slot, ws.dlogits, ws.d_loss, Rm, V);
-            gemm_row_major(cublas, Rm, D, V, ws.dlogits, false, model.embed.w, false, ws.mtp_d_out, 0.0f);
-            gemm_row_major(cublas, V, D, Rm, ws.dlogits, true, ws.mtp_out, false, model.embed.g, 1.0f);
-            dev_linear_bwd(cublas, model.mtp_adapters[m], ws.mtp_xe, ws.mtp_d_out, Rm, ws.mtp_d_in, 0.0f);
+            dev_linear_fwd(cublas, model.mtp_adapters[m], ws.mtp_in, ws.mtp_xe, Rm, ws.mtp_out, use_ste, ws, use_fp16, nullptr);
+            if (tc_ok(use_fp16, Rm, V, D)) {
+                int64_t nh = static_cast<int64_t>(Rm) * D;
+                k_f32_to_f16<<<grid_for(nh), 256>>>(ws.mtp_out, ws.fp16_b, nh);
+                gemm_rm_f16(cublas, Rm, V, D, ws.fp16_b, false, model.embed_f16, true, ws.logits, 0.0f);
+                k_ce_full_bwd<<<Rm, 256>>>(ws.logits, ws.d_mtp_tgts + slot, ws.d_mtp_wts + slot, ws.d_mtp_lss + slot, ws.dlogits, ws.d_loss, Rm, V);
+                int64_t ndl = static_cast<int64_t>(Rm) * V;
+                k_f32_to_f16<<<grid_for(ndl), 256>>>(ws.dlogits, ws.fp16_a, ndl);
+                gemm_rm_f16(cublas, Rm, D, V, ws.fp16_a, false, model.embed_f16, false, ws.mtp_d_out, 0.0f);
+                gemm_rm_f16(cublas, V, D, Rm, ws.fp16_a, true, ws.fp16_b, false, model.embed.g, 1.0f);
+            } else {
+                gemm_row_major(cublas, Rm, V, D, ws.mtp_out, false, model.embed.w, true, ws.logits, 0.0f);
+                k_ce_full_bwd<<<Rm, 256>>>(ws.logits, ws.d_mtp_tgts + slot, ws.d_mtp_wts + slot, ws.d_mtp_lss + slot, ws.dlogits, ws.d_loss, Rm, V);
+                gemm_row_major(cublas, Rm, D, V, ws.dlogits, false, model.embed.w, false, ws.mtp_d_out, 0.0f);
+                gemm_row_major(cublas, V, D, Rm, ws.dlogits, true, ws.mtp_out, false, model.embed.g, 1.0f);
+            }
+            dev_linear_bwd(cublas, model.mtp_adapters[m], ws.mtp_xe, ws.mtp_d_out, Rm, ws.mtp_d_in, 0.0f, ws, use_fp16, nullptr);
             k_scatter_add_rows<<<grid_for(static_cast<int64_t>(Rm) * D), 256>>>(ws.dh_final, ws.d_mtp_rows + slot, ws.mtp_d_in, Rm, D);
         }
     }
+    if (prof) prof->stop(prof->ce);
 
     // 8. Backward: Final Norm -> Coda -> Phase B -> Phase A -> Inject -> Prelude -> Embed
     CUDA_CHECK(cudaMemsetAsync(ws.dx, 0, static_cast<size_t>(BTD) * sizeof(float), 0));
+    if (prof) prof->start();
     k_rmsnorm_bwd<<<std::min(BT, 160), 256>>>(ws.x, model.final_norm.w, ws.inv_rms_f, ws.dh_final, model.final_norm.g, ws.dx, BT, D);
+    if (prof) prof->stop(prof->norm);
     for (int32_t i = cfg.coda_layers - 1; i >= 0; --i) {
-        dev_block_bwd(cublas, model.coda[i], cfg, ws.coda_c[i], ws, ws.dx, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, ws.dx_tmp, bp);
+        dev_block_bwd(cublas, model.coda[i], cfg, ws.coda_c[i], ws, ws.dx, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, ws.dx_tmp, bp, nullptr, 0, use_fp16, prof);
         std::swap(ws.dx, ws.dx_tmp);
     }
 
@@ -1762,11 +1996,11 @@ static float forward_backward_batch_gpu(cublasHandle_t cublas, DevModel& model, 
                 if (model.core[i].is_gqa) {
                     dev_block_bwd(cublas, model.core[i], cfg, ws.core_b_c[r][i], ws, ws.dxb_blk,
                                   nullptr, nullptr, pc.k_rope, pc.v, ws.dK_a[idx], ws.dV_a[idx],
-                                  nullptr, nullptr, ws.dxb_tmp, bp);
+                                  nullptr, nullptr, ws.dxb_tmp, bp, ws.d_r_thinks, r, use_fp16, prof);
                 } else {
                     dev_block_bwd(cublas, model.core[i], cfg, ws.core_b_c[r][i], ws, ws.dxb_blk,
                                   nullptr, ws.dS_a[idx], nullptr, nullptr, nullptr, nullptr,
-                                  nullptr, nullptr, ws.dxb_tmp, bp);
+                                  nullptr, nullptr, ws.dxb_tmp, bp, ws.d_r_thinks, r, use_fp16, prof);
                 }
                 std::swap(ws.dxb_blk, ws.dxb_tmp);
             }
@@ -1782,11 +2016,11 @@ static float forward_backward_batch_gpu(cublasHandle_t cublas, DevModel& model, 
             if (model.core[i].is_gqa) {
                 dev_block_bwd(cublas, model.core[i], cfg, ws.core_a_c[r][i], ws, ws.dxa,
                               nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-                              ws.dK_a[idx], ws.dV_a[idx], ws.dxa_tmp, bp);
+                              ws.dK_a[idx], ws.dV_a[idx], ws.dxa_tmp, bp, nullptr, 0, use_fp16, prof);
             } else {
                 dev_block_bwd(cublas, model.core[i], cfg, ws.core_a_c[r][i], ws, ws.dxa,
                               ws.dS_a[idx], nullptr, nullptr, nullptr, nullptr, nullptr,
-                              nullptr, nullptr, ws.dxa_tmp, bp);
+                              nullptr, nullptr, ws.dxa_tmp, bp, nullptr, 0, use_fp16, prof);
             }
             std::swap(ws.dxa, ws.dxa_tmp);
         }
@@ -1794,9 +2028,9 @@ static float forward_backward_batch_gpu(cublasHandle_t cublas, DevModel& model, 
     }
     k_copy_slice_2d<<<grid_for(static_cast<int64_t>(B) * TaD), 256>>>(ws.dx, T * D, 0, ws.dxa, TaD, 0, B, TaD);
 
-    dev_linear_bwd(cublas, model.w_inject, ws.xe_inj, ws.dinj, BT, ws.dx, 1.0f);
+    dev_linear_bwd(cublas, model.w_inject, ws.xe_inj, ws.dinj, BT, ws.dx, 1.0f, ws, use_fp16, prof);
     for (int32_t i = cfg.prelude_layers - 1; i >= 0; --i) {
-        dev_block_bwd(cublas, model.prelude[i], cfg, ws.pre_c[i], ws, ws.dx, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, ws.dx_tmp, bp);
+        dev_block_bwd(cublas, model.prelude[i], cfg, ws.pre_c[i], ws, ws.dx, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, ws.dx_tmp, bp, nullptr, 0, use_fp16, prof);
         std::swap(ws.dx, ws.dx_tmp);
     }
     k_embed_bwd<<<grid_for(BTD), 256>>>(ws.d_in_toks, ws.dx, model.embed.g, model.rank_emb.g, model.file_emb.g,
@@ -2180,7 +2414,7 @@ int main(int argc, char** argv) {
                   << "                            [--best-out best.bl15] [--ckpt ckpt.bl15t] [--epochs E | --steps N]\n"
                   << "                            [--batch B] [--lr F] [--min-lr F] [--warmup W] [--ema D]\n"
                   << "                            [--cand-drop P] [--label-smooth S] [--tactical-boost T]\n"
-                  << "                            [--eval-every N] [--eval-samples M] [--ar-samples A] [--seed S]\n"
+                  << "                            [--eval-every N] [--eval-samples M] [--ar-samples A] [--fp16] [--seed S]\n"
                   << "       ./bitloop_train_cuda --grad-check [--label-smooth S] [--tactical-boost T]\n";
         cublasDestroy(cublas);
         return 1;
@@ -2190,6 +2424,7 @@ int main(int argc, char** argv) {
     int32_t steps = -1, epochs = 5, batch = 128, warmup = 100, eval_every = 500, eval_samples = 400, ar_samples = 300;
     float lr = 8e-4f, min_lr_arg = 5e-5f, cand_drop = 0.5f, ema_decay = 0.997f;
     uint32_t seed = 123;
+    bool use_fp16 = false;
     for (int i = 3; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--val" && i + 1 < argc) val_path = argv[++i];
@@ -2207,6 +2442,7 @@ int main(int argc, char** argv) {
         else if (a == "--min-lr" && i + 1 < argc) min_lr_arg = std::strtof(argv[++i], nullptr);
         else if (a == "--cand-drop" && i + 1 < argc) cand_drop = std::max(0.0f, std::min(1.0f, std::strtof(argv[++i], nullptr)));
         else if (a == "--ema" && i + 1 < argc) ema_decay = std::max(0.0f, std::min(0.99999f, std::strtof(argv[++i], nullptr)));
+        else if (a == "--fp16") use_fp16 = true;
         else if (a == "--seed" && i + 1 < argc) seed = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
     }
     if (best_out.empty()) best_out = out_path;
@@ -2240,6 +2476,7 @@ int main(int argc, char** argv) {
     auto params = model.all_params();
     size_t total_params = 0; for (auto* p : params) total_params += p->n;
     std::cout << "BitLoop-Chess Gen-2 CUDA Trainer (batch=" << batch << ", steps=" << steps
+              << ", fp16=" << (use_fp16 ? "on" : "off")
               << ", warmup=" << warmup << ", ema=" << ema_decay << ", lr=" << lr << "->" << min_lr_arg
               << ", cand_drop=" << cand_drop << ", ls=" << label_smooth << ", tac_boost=" << tactical_boost
               << ") | train=" << train_samples.size() << " val=" << val_samples.size()
@@ -2261,10 +2498,15 @@ int main(int argc, char** argv) {
     const int32_t end_step = start_step + steps;
     ThreadPool cpu_pool(std::max(1, std::min(8, static_cast<int>(std::thread::hardware_concurrency()))));
 
+    StepProf prof;
+    prof.init();
     auto t_start = std::chrono::steady_clock::now();
     for (int32_t s = start_step + 1; s <= end_step; ++s) {
+        prof.active = (s == start_step + 2);
         model.zero_grads();
-        model.refresh_ste(true);
+        prof.start();
+        model.refresh_ste(true, use_fp16);
+        prof.stop(prof.ste);
 
         std::vector<const uint16_t*> tok_ptrs(batch);
         std::vector<uint8_t> drops(batch, 0);
@@ -2288,9 +2530,11 @@ int main(int argc, char** argv) {
 
         float loss_sum = forward_backward_batch_gpu(cublas, model, ws, tok_ptrs, drops, sws, llegals, rths,
                                                     tok::SEQ_LEN, tok::IN_LEN, tok::OUT_END, tok::PV_POS,
-                                                    tok::MOVE_TGT_IDX, true, label_smooth, tok::BIDIR_PREFIX);
+                                                    tok::MOVE_TGT_IDX, true, label_smooth, tok::BIDIR_PREFIX,
+                                                    use_fp16, prof.active ? &prof : nullptr);
         float batch_loss = loss_sum / static_cast<float>(batch);
 
+        prof.start();
         CUDA_CHECK(cudaMemsetAsync(ws.d_gnorm_sq, 0, sizeof(double), 0));
         for (auto* p : params) {
             int32_t gsz = std::min(128, grid_for(static_cast<int64_t>(p->n)));
@@ -2319,6 +2563,13 @@ int main(int argc, char** argv) {
             k_adamw_ema<<<grid_for(static_cast<int64_t>(p->n)), 256>>>(
                 p->w, p->g, p->m, p->v, p->ema_w, static_cast<int64_t>(p->n),
                 cur_lr, beta1, beta2, eps, p->decay ? wd : 0.0f, bc1, bc2, gscale, ema_decay, use_ema ? 1 : 0);
+        }
+        prof.stop(prof.adam);
+        if (prof.active) {
+            std::cout << "  PROF(ms) step " << s << ": ste=" << std::fixed << std::setprecision(1) << prof.ste
+                      << " gemm=" << prof.gemm << " gla_f=" << prof.gla_f << " gla_b=" << prof.gla_b
+                      << " gqa_f=" << prof.gqa_f << " gqa_b=" << prof.gqa_b << " norm=" << prof.norm
+                      << " ce=" << prof.ce << " adam=" << prof.adam << "\n" << std::flush;
         }
 
         if (s == start_step + 1 || s % 50 == 0 || s == end_step) {
@@ -2360,6 +2611,7 @@ int main(int argc, char** argv) {
     if (!ckpt_path.empty() && !model.save_ckpt(ckpt_path, end_step, cursor, best_val_loss, use_ema)) {
         std::cerr << "Failed to save ckpt: " << ckpt_path << "\n"; return 1;
     }
+    prof.destroy();
     ws.free_all(); model.free_all();
     cublasDestroy(cublas);
     std::cout << "Saved final I2 checkpoint -> " << out_path;
