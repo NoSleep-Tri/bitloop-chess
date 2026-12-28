@@ -2054,139 +2054,22 @@ struct EvalMetrics {
 static inline float dot_f32(const float* a, const float* b, int32_t n) {
     float s = 0.0f; for (int32_t i = 0; i < n; ++i) s += a[i] * b[i]; return s;
 }
-static inline void lin_fwd(const std::vector<float>& w, int32_t in_d, int32_t out_d, const float* x, int32_t T, float* y) {
+static inline std::vector<float> quantize_w_ste_host(const std::vector<float>& w) {
     size_t n = w.size();
     double asum = 0.0; for (size_t i = 0; i < n; ++i) asum += std::fabs(w[i]);
     float g = std::max(1e-6f, static_cast<float>(asum / double(n))), inv = 1.0f / g;
     std::vector<float> we(n);
     for (size_t i = 0; i < n; ++i) we[i] = std::max(-1.0f, std::min(1.0f, std::nearbyint(w[i] * inv))) * g;
-    for (int32_t t = 0; t < T; ++t) {
-        const float* xr = x + static_cast<size_t>(t) * in_d;
-        float am = 0.0f; for (int32_t i = 0; i < in_d; ++i) am = std::max(am, std::fabs(xr[i]));
-        std::vector<float> xe(in_d, 0.0f);
-        if (am > 0.0f) {
-            float xi = 127.0f / am, xs = am / 127.0f;
-            for (int32_t i = 0; i < in_d; ++i) xe[i] = std::max(-127.0f, std::min(127.0f, std::nearbyint(xr[i] * xi))) * xs;
-        }
-        for (int32_t o = 0; o < out_d; ++o) y[static_cast<size_t>(t) * out_d + o] = dot_f32(xe.data(), we.data() + static_cast<size_t>(o) * in_d, in_d);
-    }
+    return we;
 }
-static inline void blk_fwd(const DevBlock& b, const ModelConfig& cfg, bool ema, const float* xin, int32_t T, int32_t pos_off,
-                           const float* s_init, const float* kp, const float* vp, int32_t pfx,
-                           float* xout, std::vector<float>& s_out, std::vector<float>& kr_out, std::vector<float>& v_out) {
-    const auto& nw1 = ema ? b.norm_attn.h_ema : b.norm_attn.h_w;
-    const auto& nw2 = ema ? b.norm_ffn.h_ema : b.norm_ffn.h_w;
-    const int32_t D = b.d_model, H = b.n_heads, Hd = b.head_dim, kv_dim = b.kv_dim, F = b.d_ff;
-    std::vector<float> xn(static_cast<size_t>(T) * D), q(static_cast<size_t>(T) * D), k(static_cast<size_t>(T) * kv_dim), v(static_cast<size_t>(T) * kv_dim), ao(static_cast<size_t>(T) * D, 0.0f);
-    for (int32_t t = 0; t < T; ++t) rms_norm(xin + static_cast<size_t>(t) * D, nw1.data(), xn.data() + static_cast<size_t>(t) * D, D, cfg.rms_eps);
-    lin_fwd(ema ? b.w_q.weight.h_ema : b.w_q.weight.h_w, D, D, xn.data(), T, q.data());
-    lin_fwd(ema ? b.w_k.weight.h_ema : b.w_k.weight.h_w, D, kv_dim, xn.data(), T, k.data());
-    lin_fwd(ema ? b.w_v.weight.h_ema : b.w_v.weight.h_w, D, kv_dim, xn.data(), T, v.data());
-    float inv_hd = 1.0f / std::sqrt(static_cast<float>(Hd));
-    if (!b.is_gqa) {
-        std::vector<float> al(static_cast<size_t>(T) * D);
-        lin_fwd(ema ? b.w_gate_alpha.weight.h_ema : b.w_gate_alpha.weight.h_w, D, D, xn.data(), T, al.data());
-        size_t hd2 = static_cast<size_t>(Hd) * Hd;
-        s_out.assign(static_cast<size_t>(H) * hd2, 0.0f);
-        if (s_init) std::memcpy(s_out.data(), s_init, s_out.size() * sizeof(float));
-        for (int32_t h = 0; h < H; ++h) {
-            float* S = s_out.data() + static_cast<size_t>(h) * hd2;
-            for (int32_t t = 0; t < T; ++t) {
-                const float *qh = q.data() + t * D + h * Hd, *kh = k.data() + t * D + h * Hd, *vh = v.data() + t * D + h * Hd, *ah = al.data() + t * D + h * Hd;
-                float* oh = ao.data() + t * D + h * Hd;
-                for (int32_t i = 0; i < Hd; ++i) {
-                    float dec = sigmoid(ah[i]), ki = kh[i], qi = qh[i];
-                    for (int32_t j = 0; j < Hd; ++j) { float sv = dec * S[i * Hd + j] + ki * vh[j]; S[i * Hd + j] = sv; oh[j] += qi * sv; }
-                }
-                for (int32_t j = 0; j < Hd; ++j) oh[j] *= inv_hd;
-            }
-        }
-    } else {
-        kr_out = k; v_out = v;
-        for (int32_t t = 0; t < T; ++t) {
-            apply_rope(q.data() + t * D, H, Hd, pos_off + t, cfg.rope_theta);
-            apply_rope(kr_out.data() + t * kv_dim, b.n_kv_heads, Hd, pos_off + t, cfg.rope_theta);
-        }
-        int32_t km = H / b.n_kv_heads, W = pfx + T;
-        std::vector<float> sc(W);
-        for (int32_t h = 0; h < H; ++h) {
-            int32_t kvh = h / km;
-            for (int32_t t = 0; t < T; ++t) {
-                int32_t abs_t = pfx + t;
-                int32_t je = (abs_t < tok::BIDIR_PREFIX) ? std::min(W - 1, tok::BIDIR_PREFIX - 1) : abs_t;
-                int32_t j0 = std::max(0, je - cfg.window_size + 1);
-                const float* qh = q.data() + t * D + h * Hd;
-                float ms = -1e30f;
-                for (int32_t j = j0; j <= je; ++j) {
-                    const float* kj = (j < pfx) ? (kp + j * kv_dim + kvh * Hd) : (kr_out.data() + (j - pfx) * kv_dim + kvh * Hd);
-                    float s = dot_f32(qh, kj, Hd) * inv_hd; sc[j] = s; ms = std::max(ms, s);
-                }
-                float se = 0.0f; for (int32_t j = j0; j <= je; ++j) { float e = fast_exp_scalar(sc[j] - ms); sc[j] = e; se += e; }
-                float ie = 1.0f / (se + 1e-9f);
-                float* oh = ao.data() + t * D + h * Hd;
-                for (int32_t j = j0; j <= je; ++j) {
-                    float p = sc[j] * ie;
-                    const float* vj = (j < pfx) ? (vp + j * kv_dim + kvh * Hd) : (v.data() + (j - pfx) * kv_dim + kvh * Hd);
-                    for (int32_t d = 0; d < Hd; ++d) oh[d] += p * vj[d];
-                }
-            }
-        }
+static inline void lin_fwd_vec_preq(const std::vector<float>& we, int32_t in_d, int32_t out_d, const float* xr, float* y) {
+    float am = 0.0f; for (int32_t i = 0; i < in_d; ++i) am = std::max(am, std::fabs(xr[i]));
+    std::vector<float> xe(in_d, 0.0f);
+    if (am > 0.0f) {
+        float xi = 127.0f / am, xs = am / 127.0f;
+        for (int32_t i = 0; i < in_d; ++i) xe[i] = std::max(-127.0f, std::min(127.0f, std::nearbyint(xr[i] * xi))) * xs;
     }
-    std::vector<float> op(static_cast<size_t>(T) * D), xm(static_cast<size_t>(T) * D);
-    lin_fwd(ema ? b.w_o.weight.h_ema : b.w_o.weight.h_w, D, D, ao.data(), T, op.data());
-    for (size_t i = 0; i < xm.size(); ++i) xm[i] = xin[i] + op[i];
-    for (int32_t t = 0; t < T; ++t) rms_norm(xm.data() + static_cast<size_t>(t) * D, nw2.data(), xn.data() + static_cast<size_t>(t) * D, D, cfg.rms_eps);
-    std::vector<float> fg(static_cast<size_t>(T) * F), fu(static_cast<size_t>(T) * F);
-    lin_fwd(ema ? b.w_ff_gate.weight.h_ema : b.w_ff_gate.weight.h_w, D, F, xn.data(), T, fg.data());
-    lin_fwd(ema ? b.w_ff_up.weight.h_ema : b.w_ff_up.weight.h_w, D, F, xn.data(), T, fu.data());
-    swiglu_inplace(fg.data(), fu.data(), fg.size());
-    lin_fwd(ema ? b.w_ff_down.weight.h_ema : b.w_ff_down.weight.h_w, F, D, fg.data(), T, op.data());
-    for (size_t i = 0; i < xm.size(); ++i) xout[i] = xm[i] + op[i];
-}
-static std::vector<float> fwd_hidden(const DevModel& m, bool ema, const uint16_t* toks, int32_t T, int32_t r_think) {
-    const auto& cfg = m.cfg;
-    const int32_t D = cfg.d_model, Ta = std::min(T, tok::PHASE_SPLIT), Tb = T - Ta;
-    const int32_t Ra = std::min(tok::R_PREFILL, cfg.max_loops), Rb = std::max(1, std::min(cfg.max_loops, r_think));
-    const float sa = 1.0f / std::sqrt(float(Ra)), sb = 1.0f / std::sqrt(float(Rb));
-    const auto& ew = ema ? m.embed.h_ema : m.embed.h_w;
-    const auto& rw = ema ? m.rank_emb.h_ema : m.rank_emb.h_w;
-    const auto& fw = ema ? m.file_emb.h_ema : m.file_emb.h_w;
-    std::vector<float> x(static_cast<size_t>(T) * D), xn(x.size()), inj(x.size()), ds, dkr, dv;
-    for (int32_t t = 0; t < T; ++t) {
-        uint16_t id = std::min<uint16_t>(toks[t], uint16_t(cfg.vocab_size - 1));
-        std::memcpy(x.data() + t * D, ew.data() + static_cast<size_t>(id) * D, D * sizeof(float));
-        if (m.is_gen2 && t < 64) for (int32_t d = 0; d < D; ++d) x[t * D + d] += rw[(t >> 3) * D + d] + fw[(t & 7) * D + d];
-    }
-    for (int32_t i = 0; i < cfg.prelude_layers; ++i) { blk_fwd(m.prelude[i], cfg, ema, x.data(), T, 0, nullptr, nullptr, nullptr, 0, xn.data(), ds, dkr, dv); x.swap(xn); }
-    lin_fwd(ema ? m.w_inject.weight.h_ema : m.w_inject.weight.h_w, D, D, x.data(), T, inj.data());
-    std::vector<float> xa(x.begin(), x.begin() + static_cast<size_t>(Ta) * D), xna(xa.size());
-    std::vector<std::vector<std::vector<float>>> ps(Ra, std::vector<std::vector<float>>(cfg.core_layers));
-    std::vector<std::vector<std::vector<float>>> pk(Ra, std::vector<std::vector<float>>(cfg.core_layers));
-    std::vector<std::vector<std::vector<float>>> pv(Ra, std::vector<std::vector<float>>(cfg.core_layers));
-    for (int32_t r = 0; r < Ra; ++r) {
-        for (size_t i = 0; i < xa.size(); ++i) xa[i] += sa * inj[i];
-        for (int32_t i = 0; i < cfg.core_layers; ++i) { blk_fwd(m.core[i], cfg, ema, xa.data(), Ta, 0, nullptr, nullptr, nullptr, 0, xna.data(), ps[r][i], pk[r][i], pv[r][i]); xa.swap(xna); }
-    }
-    std::copy(xa.begin(), xa.end(), x.begin());
-    if (Tb > 0) {
-        size_t bo = static_cast<size_t>(Ta) * D;
-        std::vector<float> xb(x.begin() + bo, x.end()), xnb(xb.size());
-        for (int32_t r = 0; r < Rb; ++r) {
-            int32_t sr = std::min(r, Ra - 1);
-            for (size_t i = 0; i < xb.size(); ++i) xb[i] += sb * inj[bo + i];
-            for (int32_t i = 0; i < cfg.core_layers; ++i) {
-                blk_fwd(m.core[i], cfg, ema, xb.data(), Tb, Ta, m.core[i].is_gqa ? nullptr : ps[sr][i].data(),
-                        m.core[i].is_gqa ? pk[sr][i].data() : nullptr, m.core[i].is_gqa ? pv[sr][i].data() : nullptr, Ta, xnb.data(), ds, dkr, dv);
-                xb.swap(xnb);
-            }
-        }
-        std::copy(xb.begin(), xb.end(), x.begin() + bo);
-    }
-    for (int32_t i = 0; i < cfg.coda_layers; ++i) { blk_fwd(m.coda[i], cfg, ema, x.data(), T, 0, nullptr, nullptr, nullptr, 0, xn.data(), ds, dkr, dv); x.swap(xn); }
-    std::vector<float> hf(x.size());
-    const auto& fn = ema ? m.final_norm.h_ema : m.final_norm.h_w;
-    for (int32_t t = 0; t < T; ++t) rms_norm(x.data() + t * D, fn.data(), hf.data() + t * D, D, cfg.rms_eps);
-    return hf;
+    for (int32_t o = 0; o < out_d; ++o) y[o] = dot_f32(xe.data(), we.data() + static_cast<size_t>(o) * in_d, in_d);
 }
 static uint16_t pick_c(const std::vector<float>& ew, int32_t D, const float* h, const std::vector<uint16_t>& cs) {
     uint16_t bi = cs[0]; float bs = -1e30f;
@@ -2211,48 +2094,142 @@ static float ce_loss_only(const std::vector<float>& ew, int32_t D, int32_t V, co
     double se = 0.0; for (float& x : lg) { x = fast_exp_scalar(x - ml); se += x; }
     return -wt * std::log(std::max(1e-12f, lg[tp] / static_cast<float>(se + 1e-12)));
 }
-static EvalMetrics run_eval(const DevModel& m, bool ema, const std::vector<BldSample>& val, size_t max_loss, size_t ar_samples) {
+// Batched forward-only GPU pass reusing DevScratch (B <= ws.B, T <= ws.T).
+static void forward_hidden_batch_gpu(cublasHandle_t cublas, DevModel& model, DevScratch& ws,
+                                     const uint16_t* const* tok_ptrs, const int32_t* r_thinks,
+                                     int32_t B, int32_t T, std::vector<float>& h_out) {
+    const auto& cfg = model.cfg;
+    const int32_t D = cfg.d_model, V = cfg.vocab_size;
+    const int32_t Ta = std::min(T, tok::PHASE_SPLIT), Tb = T - Ta;
+    const int32_t Ra = std::min(tok::R_PREFILL, cfg.max_loops);
+    const int32_t BT = B * T, BTD = BT * D;
+    const float scale_a = 1.0f / std::sqrt(static_cast<float>(Ra));
+    const int32_t bp = model.is_gen2 ? tok::BIDIR_PREFIX : 0;
+
+    for (int32_t b = 0; b < B; ++b) {
+        for (int32_t t = 0; t < T; ++t) ws.h_in_toks[static_cast<size_t>(b) * T + t] = std::min<uint16_t>(tok_ptrs[b][t], uint16_t(V - 1));
+        ws.h_r_thinks[b] = std::max(1, std::min(cfg.max_loops, r_thinks[b]));
+    }
+    int32_t max_r_b = 1;
+    for (int32_t b = 0; b < B; ++b) max_r_b = std::max(max_r_b, ws.h_r_thinks[b]);
+
+    CUDA_CHECK(cudaMemcpyAsync(ws.d_in_toks, ws.h_in_toks, static_cast<size_t>(BT) * sizeof(uint16_t), cudaMemcpyHostToDevice, 0));
+    CUDA_CHECK(cudaMemcpyAsync(ws.d_r_thinks, ws.h_r_thinks, B * sizeof(int32_t), cudaMemcpyHostToDevice, 0));
+
+    k_embed_fwd<<<grid_for(BTD), 256>>>(ws.d_in_toks, model.embed.w, model.rank_emb.w, model.file_emb.w,
+                                        ws.x, B, T, D, V, model.is_gen2 ? 1 : 0);
+    for (int32_t i = 0; i < cfg.prelude_layers; ++i) {
+        dev_block_fwd(cublas, model.prelude[i], cfg, ws.x, B, T, 0, nullptr, nullptr, nullptr, 0, ws.dx_tmp, ws.pre_c[i], ws, true, bp, nullptr, 0, false, nullptr);
+        std::swap(ws.x, ws.dx_tmp);
+    }
+    CUDA_CHECK(cudaMemcpyAsync(ws.e_anchor, ws.x, static_cast<size_t>(BTD) * sizeof(float), cudaMemcpyDeviceToDevice, 0));
+    dev_linear_fwd(cublas, model.w_inject, ws.e_anchor, ws.xe_inj, BT, ws.inj, true, ws, false, nullptr);
+
+    const int32_t TaD = Ta * D, TbD = Tb * D;
+    k_copy_slice_2d<<<grid_for(static_cast<int64_t>(B) * TaD), 256>>>(ws.xa_buf, TaD, 0, ws.x, T * D, 0, B, TaD);
+    for (int32_t r = 0; r < Ra; ++r) {
+        k_add_slice_2d_scaled<<<grid_for(static_cast<int64_t>(B) * TaD), 256>>>(ws.xa_buf, TaD, 0, ws.inj, T * D, 0, B, TaD, scale_a);
+        for (int32_t i = 0; i < cfg.core_layers; ++i) {
+            dev_block_fwd(cublas, model.core[i], cfg, ws.xa_buf, B, Ta, 0, nullptr, nullptr, nullptr, 0, ws.xa_tmp, ws.core_a_c[r][i], ws, true, bp, nullptr, 0, false, nullptr);
+            std::swap(ws.xa_buf, ws.xa_tmp);
+        }
+    }
+    k_copy_slice_2d<<<grid_for(static_cast<int64_t>(B) * TaD), 256>>>(ws.x, T * D, 0, ws.xa_buf, TaD, 0, B, TaD);
+
+    if (Tb > 0) {
+        k_copy_slice_2d<<<grid_for(static_cast<int64_t>(B) * TbD), 256>>>(ws.xb_state, TbD, 0, ws.x, T * D, TaD, B, TbD);
+        for (int32_t r = 0; r < max_r_b; ++r) {
+            int32_t src_r = std::min(r, Ra - 1);
+            k_phaseb_prep_fwd<<<grid_for(static_cast<int64_t>(B) * TbD), 256>>>(ws.xb_in, ws.xb_state, ws.inj, ws.d_r_thinks, r, B, T, Tb, Ta, D);
+            for (int32_t i = 0; i < cfg.core_layers; ++i) {
+                const DevBlockCache& pc = ws.core_a_c[src_r][i];
+                const float* si = model.core[i].is_gqa ? nullptr : pc.S_hist;
+                const float* kp = model.core[i].is_gqa ? pc.k_rope : nullptr;
+                const float* vp = model.core[i].is_gqa ? pc.v : nullptr;
+                dev_block_fwd(cublas, model.core[i], cfg, ws.xb_in, B, Tb, Ta, si, kp, vp, Ta, ws.xb_tmp, ws.core_b_c[r][i], ws, true, bp, ws.d_r_thinks, r, false, nullptr);
+                std::swap(ws.xb_in, ws.xb_tmp);
+            }
+            k_phaseb_commit_fwd<<<grid_for(static_cast<int64_t>(B) * TbD), 256>>>(ws.xb_state, ws.xb_in, ws.d_r_thinks, r, B, TbD);
+        }
+        k_copy_slice_2d<<<grid_for(static_cast<int64_t>(B) * TbD), 256>>>(ws.x, T * D, TaD, ws.xb_state, TbD, 0, B, TbD);
+    }
+
+    for (int32_t i = 0; i < cfg.coda_layers; ++i) {
+        dev_block_fwd(cublas, model.coda[i], cfg, ws.x, B, T, 0, nullptr, nullptr, nullptr, 0, ws.dx_tmp, ws.coda_c[i], ws, true, bp, nullptr, 0, false, nullptr);
+        std::swap(ws.x, ws.dx_tmp);
+    }
+    k_rmsnorm_fwd<<<BT, 256>>>(ws.x, model.final_norm.w, ws.h_final, ws.inv_rms_f, BT, D, cfg.rms_eps);
+    h_out.resize(static_cast<size_t>(BTD));
+    CUDA_CHECK(cudaMemcpyAsync(h_out.data(), ws.h_final, static_cast<size_t>(BTD) * sizeof(float), cudaMemcpyDeviceToHost, 0));
+    CUDA_CHECK(cudaStreamSynchronize(0));
+}
+
+static EvalMetrics run_eval_gpu(cublasHandle_t cublas, DevModel& m, DevScratch& ws, bool ema,
+                                const std::vector<BldSample>& val, size_t max_loss, size_t ar_samples) {
     EvalMetrics em;
     const auto& cfg = m.cfg;
     const int32_t T = tok::SEQ_LEN - 1, D = cfg.d_model, V = cfg.vocab_size;
     const auto& ew = ema ? m.embed.h_ema : m.embed.h_w;
+    std::vector<std::vector<float>> mtp_we(cfg.mtp_heads);
+    for (int32_t mh = 0; mh < cfg.mtp_heads; ++mh) {
+        mtp_we[mh] = quantize_w_ste_host(ema ? m.mtp_adapters[mh].weight.h_ema : m.mtp_adapters[mh].weight.h_w);
+    }
+
+    // Temporarily point DevParam::w at ema_w during eval so dev_block_fwd runs EMA weights cleanly.
+    auto params = m.all_params();
+    if (ema) for (auto* p : params) std::swap(p->w, p->ema_w);
+    m.refresh_ste(true, false);
+
     int32_t nt = std::max(1, std::min(4, static_cast<int32_t>(std::thread::hardware_concurrency())));
     ThreadPool pool(nt);
     size_t nl = std::min(val.size(), max_loss), na = std::min(val.size(), ar_samples);
-    std::vector<double> ll(nt, 0.0); std::vector<size_t> lnl(nt, 0), lnm2(nt, 0), lm2h(nt, 0);
-    std::atomic<size_t> next_l{0};
-    pool.run([&](int tid, int) {
-        std::vector<float> mtp_h(D);
-        size_t i = 0;
-        while ((i = next_l.fetch_add(1, std::memory_order_relaxed)) < nl) {
-            const auto& s = val[(i * val.size()) / nl];
-            auto h = fwd_hidden(m, ema, s.tokens, T, tok::r_tok_to_loops(s.tokens[tok::R_TGT_IDX]));
-            float ws = 0.0f; for (int32_t t = tok::IN_LEN; t < tok::OUT_END; ++t) if (s.tokens[t] != tok::PAD) ws += token_loss_weight(t, tok::MOVE_TGT_IDX);
-            float iw = ws > 0 ? 1.0f / ws : 0.0f, sl = 0.0f;
-            auto lids = extract_legal_ids(s.tokens);
-            for (int32_t t = tok::IN_LEN; t < tok::OUT_END; ++t) {
-                if (s.tokens[t] == tok::PAD) continue;
-                float wt = token_loss_weight(t, tok::MOVE_TGT_IDX) * iw;
-                sl += ce_loss_only(ew, D, V, h.data() + (t - 1) * D, s.tokens[t], wt, is_root_move_target_idx(t, tok::MOVE_TGT_IDX) ? &lids : nullptr);
-            }
-            for (int32_t mh = 0; mh < cfg.mtp_heads; ++mh) {
-                int32_t t = tok::PV_POS + 2 + mh; if (s.tokens[t] == tok::PAD) continue;
-                lin_fwd(ema ? m.mtp_adapters[mh].weight.h_ema : m.mtp_adapters[mh].weight.h_w, D, D, h.data() + tok::PV_POS * D, 1, mtp_h.data());
-                sl += ce_loss_only(ew, D, V, mtp_h.data(), s.tokens[t], 0.3f / cfg.mtp_heads);
-            }
-            ll[tid] += sl; ++lnl[tid];
-            ChessBoard b; b.from_input_tokens(s.tokens); Move mv1;
-            if (s.tokens[tok::M2_PV_TGT] >= tok::MOVE_BASE && b.find_uci_move(tok::move_vocab().decode(s.tokens[tok::MOVE_TGT_IDX]), mv1)) {
-                b.make_move(mv1); auto ol = b.generate_legal();
-                if (!ol.empty()) {
-                    std::vector<uint16_t> nc; for (const auto& om : ol) nc.push_back(tok::move_vocab().encode(om.to_uci()));
-                    ++lnm2[tid]; if (pick_c(ew, D, h.data() + (tok::M2_PV_TGT - 1) * D, nc) == s.tokens[tok::M2_PV_TGT]) ++lm2h[tid];
+    size_t n_loss = 0, n_m2 = 0, m2h = 0;
+    std::vector<float> h_out;
+
+    for (size_t base = 0; base < nl; base += static_cast<size_t>(ws.B)) {
+        int32_t bs = static_cast<int32_t>(std::min<size_t>(ws.B, nl - base));
+        std::vector<const uint16_t*> ptrs(bs);
+        std::vector<int32_t> rths(bs);
+        for (int32_t b = 0; b < bs; ++b) {
+            const auto& s = val[((base + b) * val.size()) / nl];
+            ptrs[b] = s.tokens;
+            rths[b] = tok::r_tok_to_loops(s.tokens[tok::R_TGT_IDX]);
+        }
+        forward_hidden_batch_gpu(cublas, m, ws, ptrs.data(), rths.data(), bs, T, h_out);
+        std::vector<double> ll(nt, 0.0); std::vector<size_t> lnm2(nt, 0), lm2h(nt, 0);
+        pool.run([&](int tid, int nthr) {
+            std::vector<float> mtp_h(D);
+            for (int32_t b = tid; b < bs; b += nthr) {
+                const auto& s = val[((base + b) * val.size()) / nl];
+                const float* hb = h_out.data() + static_cast<size_t>(b) * T * D;
+                float wsum = 0.0f;
+                for (int32_t t = tok::IN_LEN; t < tok::OUT_END; ++t) if (s.tokens[t] != tok::PAD) wsum += token_loss_weight(t, tok::MOVE_TGT_IDX);
+                float iw = wsum > 0 ? 1.0f / wsum : 0.0f, sl = 0.0f;
+                auto lids = extract_legal_ids(s.tokens);
+                for (int32_t t = tok::IN_LEN; t < tok::OUT_END; ++t) {
+                    if (s.tokens[t] == tok::PAD) continue;
+                    float wt = token_loss_weight(t, tok::MOVE_TGT_IDX) * iw;
+                    sl += ce_loss_only(ew, D, V, hb + (t - 1) * D, s.tokens[t], wt, is_root_move_target_idx(t, tok::MOVE_TGT_IDX) ? &lids : nullptr);
+                }
+                for (int32_t mh = 0; mh < cfg.mtp_heads; ++mh) {
+                    int32_t t = tok::PV_POS + 2 + mh; if (s.tokens[t] == tok::PAD) continue;
+                    lin_fwd_vec_preq(mtp_we[mh], D, D, hb + tok::PV_POS * D, mtp_h.data());
+                    sl += ce_loss_only(ew, D, V, mtp_h.data(), s.tokens[t], 0.3f / cfg.mtp_heads);
+                }
+                ll[tid] += sl;
+                ChessBoard brd; brd.from_input_tokens(s.tokens); Move mv1;
+                if (s.tokens[tok::M2_PV_TGT] >= tok::MOVE_BASE && brd.find_uci_move(tok::move_vocab().decode(s.tokens[tok::MOVE_TGT_IDX]), mv1)) {
+                    brd.make_move(mv1); auto ol = brd.generate_legal();
+                    if (!ol.empty()) {
+                        std::vector<uint16_t> nc; for (const auto& om : ol) nc.push_back(tok::move_vocab().encode(om.to_uci()));
+                        ++lnm2[tid]; if (pick_c(ew, D, hb + (tok::M2_PV_TGT - 1) * D, nc) == s.tokens[tok::M2_PV_TGT]) ++lm2h[tid];
+                    }
                 }
             }
-        }
-    });
-    size_t n_loss = 0, n_m2 = 0, m2h = 0;
-    for (int t = 0; t < nt; ++t) { em.val_loss += ll[t]; n_loss += lnl[t]; n_m2 += lnm2[t]; m2h += lm2h[t]; }
+        });
+        for (int t = 0; t < nt; ++t) { em.val_loss += ll[t]; n_m2 += lnm2[t]; m2h += lm2h[t]; }
+        n_loss += static_cast<size_t>(bs);
+    }
     if (n_loss) em.val_loss /= double(n_loss);
     em.m2_top1 = n_m2 ? 100.0 * double(m2h) / double(n_m2) : 0.0;
 
@@ -2261,53 +2238,95 @@ static EvalMetrics run_eval(const DevModel& m, bool ema, const std::vector<BldSa
     std::vector<uint16_t> th_cs, ev_cs;
     for (uint16_t id = tok::THREAT_BASE; id <= tok::THREAT_NONE; ++id) th_cs.push_back(id);
     for (uint16_t id = tok::EV_BASE; id < tok::EV_BASE + 11; ++id) ev_cs.push_back(id);
-    std::vector<size_t> nar(nt, 0), h1(nt, 0), h3(nt, 0), th(nt, 0), tb(nt, 0), ne6(nt, 0), e6h(nt, 0), ne25(nt, 0), e25h(nt, 0);
-    std::atomic<size_t> next_a{0};
-    pool.run([&](int tid, int) {
+
+    size_t n_ar = 0, s1 = 0, s3 = 0, sth = 0, stb = 0, s6 = 0, s25 = 0;
+    for (size_t base = 0; base < na; base += static_cast<size_t>(ws.B)) {
+        int32_t bs = static_cast<int32_t>(std::min<size_t>(ws.B, na - base));
+        std::vector<uint16_t> seqs(static_cast<size_t>(bs) * tok::SEQ_LEN, tok::PAD);
+        std::vector<const uint16_t*> ptrs(bs);
+        std::vector<int32_t> rths(bs, tok::R_PREFILL);
+        std::vector<ChessBoard> boards(bs);
+        std::vector<std::vector<uint16_t>> mvcs(bs);
+        std::vector<uint8_t> valid(bs, 0);
+        for (int32_t b = 0; b < bs; ++b) {
+            const auto& s = val[((base + b) * val.size()) / na];
+            std::memcpy(seqs.data() + static_cast<size_t>(b) * tok::SEQ_LEN, s.tokens, tok::IN_LEN * sizeof(uint16_t));
+            ptrs[b] = seqs.data() + static_cast<size_t>(b) * tok::SEQ_LEN;
+            boards[b].from_input_tokens(s.tokens);
+            auto legal = boards[b].generate_legal();
+            if (!legal.empty()) {
+                valid[b] = 1;
+                for (const auto& mv : legal) mvcs[b].push_back(tok::move_vocab().encode(mv.to_uci()));
+            }
+        }
+        auto row_last = [&](int32_t b, int32_t len) -> const float* {
+            return h_out.data() + (static_cast<size_t>(b) * len + (len - 1)) * D;
+        };
+        forward_hidden_batch_gpu(cublas, m, ws, ptrs.data(), rths.data(), bs, tok::IN_LEN, h_out);
+        for (int32_t b = 0; b < bs; ++b) if (valid[b]) {
+            const auto& s = val[((base + b) * val.size()) / na];
+            uint16_t* sq = seqs.data() + static_cast<size_t>(b) * tok::SEQ_LEN;
+            uint16_t tt = pick_c(ew, D, row_last(b, tok::IN_LEN), t_cs);
+            uint16_t rt = tok::t_tok_to_r_tok(tt);
+            sq[78] = tt; sq[79] = rt; rths[b] = tok::r_tok_to_loops(rt);
+            if (tt == s.tokens[78]) ++stb;
+        }
+        forward_hidden_batch_gpu(cublas, m, ws, ptrs.data(), rths.data(), bs, 80, h_out);
+        for (int32_t b = 0; b < bs; ++b) if (valid[b]) seqs[static_cast<size_t>(b) * tok::SEQ_LEN + 80] = pick_c(ew, D, row_last(b, 80), tag_cs);
+        forward_hidden_batch_gpu(cublas, m, ws, ptrs.data(), rths.data(), bs, 81, h_out);
+        for (int32_t b = 0; b < bs; ++b) if (valid[b]) {
+            const auto& s = val[((base + b) * val.size()) / na];
+            uint16_t* sq = seqs.data() + static_cast<size_t>(b) * tok::SEQ_LEN;
+            sq[81] = pick_c(ew, D, row_last(b, 81), th_cs);
+            if (sq[81] == s.tokens[81]) ++sth;
+            sq[82] = tok::CAND;
+        }
+        forward_hidden_batch_gpu(cublas, m, ws, ptrs.data(), rths.data(), bs, 83, h_out);
+        for (int32_t b = 0; b < bs; ++b) if (valid[b]) seqs[static_cast<size_t>(b) * tok::SEQ_LEN + 83] = pick_c(ew, D, row_last(b, 83), mvcs[b]);
+        forward_hidden_batch_gpu(cublas, m, ws, ptrs.data(), rths.data(), bs, 84, h_out);
+        for (int32_t b = 0; b < bs; ++b) if (valid[b]) {
+            uint16_t c1 = seqs[static_cast<size_t>(b) * tok::SEQ_LEN + 83];
+            std::vector<uint16_t> c2c; for (uint16_t id : mvcs[b]) if (id != c1) c2c.push_back(id);
+            if (c2c.empty()) c2c = mvcs[b];
+            seqs[static_cast<size_t>(b) * tok::SEQ_LEN + 84] = pick_c(ew, D, row_last(b, 84), c2c);
+        }
+        forward_hidden_batch_gpu(cublas, m, ws, ptrs.data(), rths.data(), bs, 85, h_out);
+        for (int32_t b = 0; b < bs; ++b) if (valid[b]) {
+            uint16_t* sq = seqs.data() + static_cast<size_t>(b) * tok::SEQ_LEN;
+            sq[85] = pick_c(ew, D, row_last(b, 85), ev_cs);
+            sq[86] = tok::PV;
+        }
+        forward_hidden_batch_gpu(cublas, m, ws, ptrs.data(), rths.data(), bs, 87, h_out);
         std::vector<float> mtp_h(D);
-        size_t i = 0;
-        while ((i = next_a.fetch_add(1, std::memory_order_relaxed)) < na) {
-            const auto& s = val[(i * val.size()) / na];
-            ChessBoard board; board.from_input_tokens(s.tokens); auto legal = board.generate_legal();
-            if (legal.empty()) continue;
-            std::vector<uint16_t> mvc; for (const auto& mv : legal) mvc.push_back(tok::move_vocab().encode(mv.to_uci()));
-            uint16_t seq[tok::SEQ_LEN]; std::memcpy(seq, s.tokens, tok::IN_LEN * sizeof(uint16_t));
-            auto h = fwd_hidden(m, ema, seq, tok::IN_LEN, tok::R_PREFILL);
-            uint16_t tt = pick_c(ew, D, h.data() + (tok::IN_LEN - 1) * D, t_cs);
-            uint16_t rt = tok::t_tok_to_r_tok(tt); int32_t rth = tok::r_tok_to_loops(rt);
-            seq[78] = tt; seq[79] = rt; if (tt == s.tokens[78]) ++tb[tid];
-            h = fwd_hidden(m, ema, seq, 80, rth); seq[80] = pick_c(ew, D, h.data() + 79 * D, tag_cs);
-            h = fwd_hidden(m, ema, seq, 81, rth); seq[81] = pick_c(ew, D, h.data() + 80 * D, th_cs); if (seq[81] == s.tokens[81]) ++th[tid];
-            seq[82] = tok::CAND;
-            h = fwd_hidden(m, ema, seq, 83, rth); uint16_t c1 = pick_c(ew, D, h.data() + 82 * D, mvc); seq[83] = c1;
-            std::vector<uint16_t> c2c; for (uint16_t id : mvc) if (id != c1) c2c.push_back(id); if (c2c.empty()) c2c = mvc;
-            h = fwd_hidden(m, ema, seq, 84, rth); seq[84] = pick_c(ew, D, h.data() + 83 * D, c2c);
-            h = fwd_hidden(m, ema, seq, 85, rth); seq[85] = pick_c(ew, D, h.data() + 84 * D, ev_cs);
-            seq[86] = tok::PV;
-            h = fwd_hidden(m, ema, seq, 87, rth); uint16_t pv1 = pick_c(ew, D, h.data() + 86 * D, mvc); seq[87] = pv1;
-            ChessBoard sim = board; Move pm; if (sim.find_uci_move(tok::move_vocab().decode(pv1), pm)) sim.make_move(pm);
+        for (int32_t b = 0; b < bs; ++b) if (valid[b]) {
+            uint16_t* sq = seqs.data() + static_cast<size_t>(b) * tok::SEQ_LEN;
+            uint16_t pv1 = pick_c(ew, D, row_last(b, 87), mvcs[b]); sq[87] = pv1;
+            ChessBoard sim = boards[b]; Move pm; if (sim.find_uci_move(tok::move_vocab().decode(pv1), pm)) sim.make_move(pm);
             for (int32_t mh = 0; mh < 3; ++mh) {
-                seq[88 + mh] = tok::EOS; auto nl_m = sim.generate_legal(); if (nl_m.empty() || mh >= cfg.mtp_heads) continue;
+                sq[88 + mh] = tok::EOS; auto nl_m = sim.generate_legal(); if (nl_m.empty() || mh >= cfg.mtp_heads) continue;
                 std::vector<uint16_t> nc; for (const auto& nm : nl_m) nc.push_back(tok::move_vocab().encode(nm.to_uci()));
-                lin_fwd(ema ? m.mtp_adapters[mh].weight.h_ema : m.mtp_adapters[mh].weight.h_w, D, D, h.data() + 86 * D, 1, mtp_h.data());
-                uint16_t bid = pick_c(ew, D, mtp_h.data(), nc); seq[88 + mh] = bid;
+                lin_fwd_vec_preq(mtp_we[mh], D, D, row_last(b, 87), mtp_h.data());
+                uint16_t bid = pick_c(ew, D, mtp_h.data(), nc); sq[88 + mh] = bid;
                 Move mm; if (sim.find_uci_move(tok::move_vocab().decode(bid), mm)) sim.make_move(mm);
             }
-            seq[91] = tok::THINK_CLOSE; seq[92] = tok::MOVE_TOK;
-            h = fwd_hidden(m, ema, seq, 93, rth);
-            std::vector<std::pair<float, uint16_t>> sc;
-            for (uint16_t id : mvc) sc.push_back({dot_f32(ew.data() + static_cast<size_t>(id) * D, h.data() + 92 * D, D), id});
-            std::sort(sc.begin(), sc.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-            uint16_t tm1 = s.tokens[tok::MOVE_TGT_IDX]; bool ok1 = (sc[0].second == tm1);
-            if (ok1) ++h1[tid];
-            if (s.tokens[70] == tok::ELO_BASE + 0) { ++ne6[tid]; if (ok1) ++e6h[tid]; }
-            else if (s.tokens[70] == tok::ELO_BASE + 6) { ++ne25[tid]; if (ok1) ++e25h[tid]; }
-            for (size_t k = 0; k < std::min<size_t>(3, sc.size()); ++k) if (sc[k].second == tm1) { ++h3[tid]; break; }
-            ++nar[tid];
+            sq[91] = tok::THINK_CLOSE; sq[92] = tok::MOVE_TOK;
         }
-    });
-    size_t n_ar = 0, s1 = 0, s3 = 0, sth = 0, stb = 0, s6 = 0, s25 = 0;
-    for (int t = 0; t < nt; ++t) { n_ar += nar[t]; s1 += h1[t]; s3 += h3[t]; sth += th[t]; stb += tb[t]; em.n_e600 += ne6[t]; s6 += e6h[t]; em.n_e2500 += ne25[t]; s25 += e25h[t]; }
+        forward_hidden_batch_gpu(cublas, m, ws, ptrs.data(), rths.data(), bs, 93, h_out);
+        for (int32_t b = 0; b < bs; ++b) if (valid[b]) {
+            const auto& s = val[((base + b) * val.size()) / na];
+            const float* hr = row_last(b, 93);
+            std::vector<std::pair<float, uint16_t>> sc;
+            for (uint16_t id : mvcs[b]) sc.push_back({dot_f32(ew.data() + static_cast<size_t>(id) * D, hr, D), id});
+            std::sort(sc.begin(), sc.end(), [](const auto& a, const auto& c) { return a.first > c.first; });
+            uint16_t tm1 = s.tokens[tok::MOVE_TGT_IDX]; bool ok1 = (sc[0].second == tm1);
+            if (ok1) ++s1;
+            if (s.tokens[70] == tok::ELO_BASE + 0) { ++em.n_e600; if (ok1) ++s6; }
+            else if (s.tokens[70] == tok::ELO_BASE + 6) { ++em.n_e2500; if (ok1) ++s25; }
+            for (size_t k = 0; k < std::min<size_t>(3, sc.size()); ++k) if (sc[k].second == tm1) { ++s3; break; }
+            ++n_ar;
+        }
+    }
+    if (ema) for (auto* p : params) std::swap(p->w, p->ema_w);
     if (n_ar) { em.ar_m1_top1 = 100.0 * s1 / n_ar; em.ar_m1_top3 = 100.0 * s3 / n_ar; em.ar_threat_acc = 100.0 * sth / n_ar; em.ar_t_bin_acc = 100.0 * stb / n_ar; }
     em.ar_e600_m1 = em.n_e600 ? 100.0 * s6 / em.n_e600 : 0.0;
     em.ar_e2500_m1 = em.n_e2500 ? 100.0 * s25 / em.n_e2500 : 0.0;
@@ -2583,8 +2602,10 @@ int main(int argc, char** argv) {
         }
 
         if (!val_samples.empty() && (s % eval_every == 0 || s == end_step)) {
+            auto t_ev0 = std::chrono::steady_clock::now();
             model.pull_all(false, use_ema);
-            auto em = cpu_eval::run_eval(model, use_ema, val_samples, static_cast<size_t>(eval_samples), static_cast<size_t>(ar_samples));
+            auto em = cpu_eval::run_eval_gpu(cublas, model, ws, use_ema, val_samples, static_cast<size_t>(eval_samples), static_cast<size_t>(ar_samples));
+            double ev_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_ev0).count();
             std::cout << "  [VAL step " << s << (use_ema ? " EMA" : "") << "] val_loss=" << std::fixed << std::setprecision(4) << em.val_loss
                       << " | ar_m1_top1=" << std::setprecision(2) << em.ar_m1_top1 << "%"
                       << " | ar_m1_top3=" << em.ar_m1_top3 << "%"
@@ -2592,7 +2613,8 @@ int main(int argc, char** argv) {
                       << " | ar_t_bin_acc=" << em.ar_t_bin_acc << "%"
                       << " | ar_E600_m1=" << em.ar_e600_m1 << "%(" << em.n_e600 << ")"
                       << " | ar_E2500_m1=" << em.ar_e2500_m1 << "%(" << em.n_e2500 << ")"
-                      << " | m2_opp=" << em.m2_top1 << "%";
+                      << " | m2_opp=" << em.m2_top1 << "%"
+                      << " | ev=" << std::setprecision(1) << ev_sec << "s";
             if (em.ar_m1_top1 > best_ar_m1 || (em.ar_m1_top1 == best_ar_m1 && em.val_loss < best_val_loss)) {
                 best_ar_m1 = em.ar_m1_top1;
                 best_val_loss = static_cast<float>(em.val_loss);
