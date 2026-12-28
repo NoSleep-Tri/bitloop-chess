@@ -1522,7 +1522,7 @@ static void dev_block_bwd(cublasHandle_t cublas, DevBlock& blk, const ModelConfi
         int32_t blk_sz = 64;
         int32_t W = c.prefix_len + T;
         size_t shm = static_cast<size_t>(W + blk_sz) * sizeof(float);
-        k_gqa_bwd_q<<<B * H * T, blk_sz, shm>>>(c.q_rope, c.v, k_prefix, v_prefix, c.probs, ws.d_attn,
+        k_gqa_bwd_q<<<B * H * T, blk_sz, shm>>>(c.k_rope, c.v, k_prefix, v_prefix, c.probs, ws.d_attn,
                                                 ws.gqa_ds, ws.dq_rope, r_thinks, r_idx,
                                                 B, T, H, blk.n_kv_heads, Hd, c.prefix_len, cfg.window_size, bidir_prefix, inv_sqrt_hd);
         k_gqa_bwd_kv<<<B * blk.n_kv_heads * W, Hd>>>(c.q_rope, c.probs, ws.gqa_ds, ws.d_attn,
