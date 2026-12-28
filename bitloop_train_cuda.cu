@@ -783,7 +783,7 @@ static inline void gemm_row_major(cublasHandle_t cublas,
                                   float* C, float beta) {
     const float alpha = 1.0f;
     // Row-major C[M,N] = op(A)[M,K] @ op(B)[K,N]  <=>  Col-major C^T[N,M] = op(B)^T[N,K] @ op(A)^T[K,M]
-    cublasOperation_t op_b = transB ? CUBLAS_OP_N : CUBLAS_OP_T;
+    cublasOperation_t op_b = transB ? CUBLAS_OP_T : CUBLAS_OP_N;
     cublasOperation_t op_a = transA ? CUBLAS_OP_T : CUBLAS_OP_N;
     int32_t ldb = transB ? K : N;
     int32_t lda = transA ? M : K;
