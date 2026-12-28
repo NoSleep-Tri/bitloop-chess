@@ -24,10 +24,13 @@ for f in chess_train.bld chess_val.bld chess_master_gen2_ep1.bl15t; do
     fi
 done
 
-echo "=== [1/3] Compiling bitloop_train_cuda (sm_75 T4 + sm_60 P100) ==="
+SM=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -n1 | tr -d '[:space:].' || true)
+[[ "$SM" =~ ^[0-9]{2,3}$ ]] || SM=75
+ARCH="sm_${SM}"
+
+echo "=== [1/3] Compiling bitloop_train_cuda ($ARCH) ==="
 nvcc -O3 -std=c++17 \
-    -gencode arch=compute_75,code=sm_75 \
-    -gencode arch=compute_60,code=sm_60 \
+    -arch="$ARCH" \
     -Xcompiler -Wall,-Wextra \
     bitloop_train_cuda.cu -lcublas -o bitloop_train_cuda
 
