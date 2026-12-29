@@ -136,6 +136,51 @@ constexpr uint16_t TAG_CHECK   = 162;
 constexpr uint16_t TAG_PROMO   = 163;
 constexpr uint16_t TAG_ENDGAME = 164;
 
+// Gen-3 deterministic tactical reasoning tokens (165..188, keeping 189..207 spare)
+constexpr uint16_t POS_BASE      = 165; // 165..175: <POS_-5> .. <POS_+5>
+constexpr uint16_t TAC_BASE      = 176; // 176..181: <TAC_NONE>..<TAC_CHECK>
+constexpr uint16_t TAC_NONE      = 176;
+constexpr uint16_t TAC_HANG      = 177;
+constexpr uint16_t TAC_PIN       = 178;
+constexpr uint16_t TAC_SKEWER    = 179;
+constexpr uint16_t TAC_FORK      = 180;
+constexpr uint16_t TAC_CHECK     = 181;
+constexpr uint16_t TRD_BASE      = 182; // 182..188: <TRD_QUIET>..<TRD_DEFEND>
+constexpr uint16_t TRD_QUIET     = 182;
+constexpr uint16_t TRD_TAKE_FREE = 183;
+constexpr uint16_t TRD_GOOD      = 184;
+constexpr uint16_t TRD_EQ        = 185;
+constexpr uint16_t TRD_BAD       = 186;
+constexpr uint16_t TRD_EVADE     = 187;
+constexpr uint16_t TRD_DEFEND    = 188;
+
+// Gen-3 fixed sequence layout (100 tokens, BLD3 / BL18):
+// IN  [0..77]: unchanged (BIDIR_PREFIX=78, PHASE_SPLIT=79, R_PREFILL=2)
+// OUT [78..97]: T, R, TAG, POS_EVAL, THREAT_TYPE, THREAT_SQ, TRADE,
+//               <CAND>, c1, c2, <EVAL>, <PV>, m1..m4, </thinking>, <MOVE>, m1, <EOS>
+// [98..99]: <PAD>
+constexpr int32_t SEQ_LEN_V3      = 100;
+constexpr int32_t OUT_LEN_V3      = 22;
+constexpr int32_t OUT_END_V3      = 98;
+constexpr int32_t T_TGT_IDX_V3    = 78;
+constexpr int32_t R_TGT_IDX_V3    = 79;
+constexpr int32_t TAG_TGT_IDX_V3  = 80;
+constexpr int32_t POS_EVAL_IDX_V3 = 81;
+constexpr int32_t TAC_TYPE_IDX_V3 = 82;
+constexpr int32_t THREAT_SQ_IDX_V3= 83;
+constexpr int32_t TRADE_IDX_V3    = 84;
+constexpr int32_t CAND_POS_V3     = 85;
+constexpr int32_t CAND1_V3        = 86;
+constexpr int32_t CAND2_V3        = 87;
+constexpr int32_t EVAL_V3         = 88;
+constexpr int32_t PV_POS_V3       = 89;
+constexpr int32_t M1_PV_V3        = 90;
+constexpr int32_t M2_PV_V3        = 91;
+constexpr int32_t THINK_CLOSE_V3  = 94;
+constexpr int32_t MOVE_POS_V3     = 95;
+constexpr int32_t MOVE_TGT_V3     = 96;
+constexpr int32_t EOS_V3          = 97;
+
 // 208..2175 Action Space (1,968 geometric UCI moves)
 constexpr uint16_t MOVE_BASE  = 208;
 constexpr uint16_t MOVE_COUNT = 1968;
@@ -179,6 +224,12 @@ inline int32_t r_tok_to_loops(uint16_t r_tok) {
 inline uint16_t eval_to_tok(int mat_diff) {
     int c = std::max(-5, std::min(5, mat_diff));
     return static_cast<uint16_t>(EV_BASE + c + 5);
+}
+
+inline uint16_t pos_cp_to_tok(int cp) {
+    int rounded = (cp >= 0 ? (cp + 50) : (cp - 50)) / 100;
+    int c = std::max(-5, std::min(5, rounded));
+    return static_cast<uint16_t>(POS_BASE + c + 5);
 }
 
 struct MoveVocab {
@@ -293,6 +344,14 @@ inline std::string token_name(uint16_t id) {
     }
     static const char* kTags[5] = {"QUIET","CAPTURE","CHECK","PROMO","ENDGAME"};
     if (id >= TAG_QUIET && id <= TAG_ENDGAME) return kTags[id - TAG_QUIET];
+    if (id >= POS_BASE && id < POS_BASE + 11) {
+        int pv = int(id) - int(POS_BASE) - 5;
+        return "POS_" + (pv >= 0 ? std::string("+") : std::string()) + std::to_string(pv);
+    }
+    static const char* kTac[6] = {"TAC_NONE","TAC_HANG","TAC_PIN","TAC_SKEWER","TAC_FORK","TAC_CHECK"};
+    if (id >= TAC_BASE && id < TAC_BASE + 6) return kTac[id - TAC_BASE];
+    static const char* kTrd[7] = {"TRD_QUIET","TRD_TAKE_FREE","TRD_GOOD","TRD_EQ","TRD_BAD","TRD_EVADE","TRD_DEFEND"};
+    if (id >= TRD_BASE && id < TRD_BASE + 7) return kTrd[id - TRD_BASE];
     if (id >= MOVE_BASE && id < MOVE_BASE + MOVE_COUNT) return move_vocab().decode(id);
     return "<RSV>";
 }
@@ -748,6 +807,430 @@ struct ChessBoard {
         return (best_sq >= 0) ? static_cast<uint16_t>(tok::THREAT_BASE + best_sq) : tok::THREAT_NONE;
     }
 
+    static inline int piece_val_pawns(uint8_t p) {
+        static constexpr int kVal[7] = {0, 1, 3, 3, 5, 9, 100};
+        return kVal[ptype(p)];
+    }
+
+    static inline int piece_val_cp(uint8_t p) {
+        static constexpr int kVal[7] = {0, 100, 320, 330, 500, 900, 0};
+        return kVal[ptype(p)];
+    }
+
+    inline int mvv_lva_score(const Move& m) const {
+        int victim = (m.flags & 2) ? 1 : piece_val_pawns(sq[m.to]);
+        int promo_gain = m.promo ? (piece_val_pawns(m.promo) - 1) : 0;
+        int attacker = piece_val_pawns(sq[m.from]);
+        return 10 * (victim + promo_gain) - attacker;
+    }
+
+    int min_attacker_val(int s, bool by_white) const {
+        int best = 999;
+        int r = s >> 3, c = s & 7;
+        int pr = by_white ? (r - 1) : (r + 1);
+        uint8_t pawn = by_white ? P_WP : P_BP;
+        if (pr >= 0 && pr < 8) {
+            if ((c > 0 && sq[pr * 8 + c - 1] == pawn) || (c < 7 && sq[pr * 8 + c + 1] == pawn)) return 1;
+        }
+        static constexpr int ndr[8] = {2, 2, 1, 1, -1, -1, -2, -2};
+        static constexpr int ndc[8] = {1, -1, 2, -2, 2, -2, 1, -1};
+        uint8_t knight = by_white ? P_WN : P_BN;
+        for (int d = 0; d < 8; ++d) {
+            int nr = r + ndr[d], nc = c + ndc[d];
+            if (nr >= 0 && nr < 8 && nc >= 0 && nc < 8 && sq[nr * 8 + nc] == knight) return 3;
+        }
+        static constexpr int odr[4] = {1, -1, 0, 0};
+        static constexpr int odc[4] = {0, 0, 1, -1};
+        static constexpr int ddr[4] = {1, 1, -1, -1};
+        static constexpr int ddc[4] = {1, -1, 1, -1};
+        uint8_t bishop = by_white ? P_WB : P_BB, rook = by_white ? P_WR : P_BR, queen = by_white ? P_WQ : P_BQ;
+        for (int d = 0; d < 4; ++d) {
+            for (int step = 1; step < 8; ++step) {
+                int nr = r + ddr[d] * step, nc = c + ddc[d] * step;
+                if (nr < 0 || nr > 7 || nc < 0 || nc > 7) break;
+                uint8_t p = sq[nr * 8 + nc];
+                if (p) { if (p == bishop) best = std::min(best, 3); else if (p == queen) best = std::min(best, 9); break; }
+            }
+            for (int step = 1; step < 8; ++step) {
+                int nr = r + odr[d] * step, nc = c + odc[d] * step;
+                if (nr < 0 || nr > 7 || nc < 0 || nc > 7) break;
+                uint8_t p = sq[nr * 8 + nc];
+                if (p) { if (p == rook) best = std::min(best, 5); else if (p == queen) best = std::min(best, 9); break; }
+            }
+        }
+        uint8_t king = by_white ? P_WK : P_BK;
+        for (int dr = -1; dr <= 1; ++dr) {
+            for (int dc = -1; dc <= 1; ++dc) {
+                if (dr == 0 && dc == 0) continue;
+                int nr = r + dr, nc = c + dc;
+                if (nr >= 0 && nr < 8 && nc >= 0 && nc < 8 && sq[nr * 8 + nc] == king) best = std::min(best, 100);
+            }
+        }
+        return best;
+    }
+
+    int positional_eval_cp() const {
+        // Michniewski PST tables (index 0 = a8, index 63 = h1)
+        static constexpr int8_t kPstP[64] = {
+             0,  0,  0,  0,  0,  0,  0,  0,
+            50, 50, 50, 50, 50, 50, 50, 50,
+            10, 10, 20, 30, 30, 20, 10, 10,
+             5,  5, 10, 25, 25, 10,  5,  5,
+             0,  0,  0, 20, 20,  0,  0,  0,
+             5, -5,-10,  0,  0,-10, -5,  5,
+             5, 10, 10,-20,-20, 10, 10,  5,
+             0,  0,  0,  0,  0,  0,  0,  0
+        };
+        static constexpr int8_t kPstN[64] = {
+           -50,-40,-30,-30,-30,-30,-40,-50,
+           -40,-20,  0,  0,  0,  0,-20,-40,
+           -30,  0, 10, 15, 15, 10,  0,-30,
+           -30,  5, 15, 20, 20, 15,  5,-30,
+           -30,  0, 15, 20, 20, 15,  0,-30,
+           -30,  5, 10, 15, 15, 10,  5,-30,
+           -40,-20,  0,  5,  5,  0,-20,-40,
+           -50,-40,-30,-30,-30,-30,-40,-50
+        };
+        static constexpr int8_t kPstB[64] = {
+           -20,-10,-10,-10,-10,-10,-10,-20,
+           -10,  0,  0,  0,  0,  0,  0,-10,
+           -10,  0,  5, 10, 10,  5,  0,-10,
+           -10,  5,  5, 10, 10,  5,  5,-10,
+           -10,  0, 10, 10, 10, 10,  0,-10,
+           -10, 10, 10, 10, 10, 10, 10,-10,
+           -10,  5,  0,  0,  0,  0,  5,-10,
+           -20,-10,-10,-10,-10,-10,-10,-20
+        };
+        static constexpr int8_t kPstR[64] = {
+             0,  0,  0,  0,  0,  0,  0,  0,
+             5, 10, 10, 10, 10, 10, 10,  5,
+            -5,  0,  0,  0,  0,  0,  0, -5,
+            -5,  0,  0,  0,  0,  0,  0, -5,
+            -5,  0,  0,  0,  0,  0,  0, -5,
+            -5,  0,  0,  0,  0,  0,  0, -5,
+            -5,  0,  0,  0,  0,  0,  0, -5,
+             0,  0,  0,  5,  5,  0,  0,  0
+        };
+        static constexpr int8_t kPstQ[64] = {
+           -20,-10,-10, -5, -5,-10,-10,-20,
+           -10,  0,  0,  0,  0,  0,  0,-10,
+           -10,  0,  5,  5,  5,  5,  0,-10,
+            -5,  0,  5,  5,  5,  5,  0, -5,
+             0,  0,  5,  5,  5,  5,  0, -5,
+           -10,  5,  5,  5,  5,  5,  0,-10,
+           -10,  0,  5,  0,  0,  0,  0,-10,
+           -20,-10,-10, -5, -5,-10,-10,-20
+        };
+        static constexpr int8_t kPstKMg[64] = {
+           -30,-40,-40,-50,-50,-40,-40,-30,
+           -30,-40,-40,-50,-50,-40,-40,-30,
+           -30,-40,-40,-50,-50,-40,-40,-30,
+           -30,-40,-40,-50,-50,-40,-40,-30,
+           -20,-30,-30,-40,-40,-30,-30,-20,
+           -10,-20,-20,-20,-20,-20,-20,-10,
+            20, 20,  0,  0,  0,  0, 20, 20,
+            20, 30, 10,  0,  0, 10, 30, 20
+        };
+        static constexpr int8_t kPstKEg[64] = {
+           -50,-40,-30,-20,-20,-30,-40,-50,
+           -30,-20,-10,  0,  0,-10,-20,-30,
+           -30,-10, 20, 30, 30, 20,-10,-30,
+           -30,-10, 30, 40, 40, 30,-10,-30,
+           -30,-10, 30, 40, 40, 30,-10,-30,
+           -30,-10, 20, 30, 30, 20,-10,-30,
+           -30,-30,  0,  0,  0,  0,-30,-30,
+           -50,-30,-30,-30,-30,-30,-30,-50
+        };
+        static constexpr int dr8[8] = {1, -1, 0, 0, 1, 1, -1, -1};
+        static constexpr int dc8[8] = {0, 0, 1, -1, 1, -1, 1, -1};
+        static constexpr int ndr[8] = {2, 2, 1, 1, -1, -1, -2, -2};
+        static constexpr int ndc[8] = {1, -1, 2, -2, 2, -2, 1, -1};
+        const bool eg = is_endgame();
+        int score = 0;
+        for (int s = 0; s < 64; ++s) {
+            uint8_t p = sq[s];
+            if (!p) continue;
+            bool w = is_white(p);
+            uint8_t pt = ptype(p);
+            int r = s >> 3, c = s & 7;
+            int idx = w ? ((7 - r) * 8 + c) : (r * 8 + c);
+            int v = piece_val_cp(p);
+            if (pt == 1) v += kPstP[idx];
+            else if (pt == 2) v += kPstN[idx];
+            else if (pt == 3) v += kPstB[idx];
+            else if (pt == 4) v += kPstR[idx];
+            else if (pt == 5) v += kPstQ[idx];
+            else v += eg ? kPstKEg[idx] : kPstKMg[idx];
+
+            // Lightweight pseudo-mobility bonus (cp)
+            int mob = 0;
+            if (pt == 2) {
+                for (int d = 0; d < 8; ++d) {
+                    int nr = r + ndr[d], nc = c + ndc[d];
+                    if (nr >= 0 && nr < 8 && nc >= 0 && nc < 8 && !is_color(sq[nr * 8 + nc], w)) ++mob;
+                }
+                v += mob * 4;
+            } else if (pt == 3 || pt == 4 || pt == 5) {
+                int d0 = (pt == 3) ? 4 : 0, d1 = (pt == 4) ? 4 : 8;
+                for (int d = d0; d < d1; ++d) {
+                    for (int st = 1; st < 8; ++st) {
+                        int nr = r + dr8[d] * st, nc = c + dc8[d] * st;
+                        if (nr < 0 || nr > 7 || nc < 0 || nc > 7) break;
+                        uint8_t tp = sq[nr * 8 + nc];
+                        if (is_color(tp, w)) break;
+                        ++mob;
+                        if (tp) break;
+                    }
+                }
+                v += mob * ((pt == 3) ? 4 : ((pt == 4) ? 2 : 1));
+            }
+            score += w ? v : -v;
+        }
+        return white_to_move ? score : -score;
+    }
+
+    struct ThreatInfo {
+        uint16_t threat_sq_tok = tok::THREAT_NONE;
+        uint16_t threat_type_tok = tok::TAC_NONE;
+    };
+
+    ThreatInfo detect_tactical_threat() const {
+        ThreatInfo ti;
+        const bool me = white_to_move;
+        const int my_king = find_king(me);
+        if (my_king >= 0 && is_attacked(my_king, !me)) {
+            ti.threat_sq_tok = static_cast<uint16_t>(tok::THREAT_BASE + my_king);
+            ti.threat_type_tok = tok::TAC_CHECK;
+            return ti;
+        }
+        static constexpr int dr8[8] = {1, -1, 0, 0, 1, 1, -1, -1};
+        static constexpr int dc8[8] = {0, 0, 1, -1, 1, -1, 1, -1};
+        static constexpr int ndr[8] = {2, 2, 1, 1, -1, -1, -2, -2};
+        static constexpr int ndc[8] = {1, -1, 2, -2, 2, -2, 1, -1};
+
+        // 1) Fork: enemy piece attacking >= 2 friendly targets (higher value or undefended) with at least one >= minor
+        int fork_sq = -1, fork_val = 0;
+        for (int s = 0; s < 64; ++s) {
+            uint8_t ep = sq[s];
+            if (!is_color(ep, !me)) continue;
+            uint8_t ept = ptype(ep);
+            if (ept == 6) continue;
+            int ev = piece_val_pawns(ep);
+            int r = s >> 3, c = s & 7;
+            int hit_cnt = 0, max_tv = 0, best_t = -1;
+            auto consider = [&](int ts) {
+                uint8_t tp = sq[ts];
+                if (!is_color(tp, me)) return;
+                int tv = piece_val_pawns(tp);
+                if (tv > ev || !is_attacked(ts, me)) {
+                    ++hit_cnt;
+                    if (tv > max_tv) { max_tv = tv; best_t = ts; }
+                }
+            };
+            if (ept == 1) {
+                int pr = (!me) ? (r + 1) : (r - 1);
+                if (pr >= 0 && pr < 8) {
+                    if (c > 0) consider(pr * 8 + c - 1);
+                    if (c < 7) consider(pr * 8 + c + 1);
+                }
+            } else if (ept == 2) {
+                for (int d = 0; d < 8; ++d) {
+                    int nr = r + ndr[d], nc = c + ndc[d];
+                    if (nr >= 0 && nr < 8 && nc >= 0 && nc < 8) consider(nr * 8 + nc);
+                }
+            } else {
+                int d0 = (ept == 3) ? 4 : 0, d1 = (ept == 4) ? 4 : 8;
+                for (int d = d0; d < d1; ++d) {
+                    for (int st = 1; st < 8; ++st) {
+                        int nr = r + dr8[d] * st, nc = c + dc8[d] * st;
+                        if (nr < 0 || nr > 7 || nc < 0 || nc > 7) break;
+                        int ts = nr * 8 + nc;
+                        if (sq[ts]) { consider(ts); break; }
+                    }
+                }
+            }
+            if (hit_cnt >= 2 && max_tv >= 3 && max_tv > fork_val) {
+                fork_val = max_tv;
+                fork_sq = best_t;
+            }
+        }
+        if (fork_sq >= 0) {
+            ti.threat_sq_tok = static_cast<uint16_t>(tok::THREAT_BASE + fork_sq);
+            ti.threat_type_tok = tok::TAC_FORK;
+            return ti;
+        }
+
+        // 2) Pin: friendly piece pinned to friendly King or Queen by enemy slider
+        int pin_sq = -1, pin_val = 0;
+        for (int as = 0; as < 64; ++as) {
+            uint8_t ap = sq[as];
+            if (!is_color(ap, me)) continue;
+            uint8_t apt = ptype(ap);
+            if (apt != 6 && apt != 5) continue;
+            int av = piece_val_pawns(ap);
+            int ar = as >> 3, ac = as & 7;
+            for (int d = 0; d < 8; ++d) {
+                int first_sq = -1;
+                for (int st = 1; st < 8; ++st) {
+                    int nr = ar + dr8[d] * st, nc = ac + dc8[d] * st;
+                    if (nr < 0 || nr > 7 || nc < 0 || nc > 7) break;
+                    int ts = nr * 8 + nc;
+                    uint8_t tp = sq[ts];
+                    if (!tp) continue;
+                    if (first_sq < 0) {
+                        if (!is_color(tp, me) || piece_val_pawns(tp) >= av) break;
+                        first_sq = ts;
+                    } else {
+                        if (is_color(tp, !me)) {
+                            uint8_t ept = ptype(tp);
+                            bool match = (d < 4) ? (ept == 4 || ept == 5) : (ept == 3 || ept == 5);
+                            if (match) {
+                                int fv = piece_val_pawns(sq[first_sq]);
+                                if (fv > pin_val) { pin_val = fv; pin_sq = first_sq; }
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        if (pin_sq >= 0) {
+            ti.threat_sq_tok = static_cast<uint16_t>(tok::THREAT_BASE + pin_sq);
+            ti.threat_type_tok = tok::TAC_PIN;
+            return ti;
+        }
+
+        // 3) Skewer: enemy slider attacks high-value friendly piece with smaller valuable/undefended piece behind it
+        int sk_sq = -1, sk_val = 0;
+        for (int es = 0; es < 64; ++es) {
+            uint8_t ep = sq[es];
+            if (!is_color(ep, !me)) continue;
+            uint8_t ept = ptype(ep);
+            if (ept != 3 && ept != 4 && ept != 5) continue;
+            int d0 = (ept == 3) ? 4 : 0, d1 = (ept == 4) ? 4 : 8;
+            int er = es >> 3, ec = es & 7;
+            for (int d = d0; d < d1; ++d) {
+                int front_sq = -1;
+                for (int st = 1; st < 8; ++st) {
+                    int nr = er + dr8[d] * st, nc = ec + dc8[d] * st;
+                    if (nr < 0 || nr > 7 || nc < 0 || nc > 7) break;
+                    int ts = nr * 8 + nc;
+                    uint8_t tp = sq[ts];
+                    if (!tp) continue;
+                    if (front_sq < 0) {
+                        if (!is_color(tp, me) || piece_val_pawns(tp) < 5) break;
+                        front_sq = ts;
+                    } else {
+                        if (is_color(tp, me)) {
+                            int fv = piece_val_pawns(sq[front_sq]);
+                            int bv = piece_val_pawns(tp);
+                            if (fv > bv && (bv >= 3 || !is_attacked(ts, me)) && fv > sk_val) {
+                                sk_val = fv;
+                                sk_sq = front_sq;
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        if (sk_sq >= 0) {
+            ti.threat_sq_tok = static_cast<uint16_t>(tok::THREAT_BASE + sk_sq);
+            ti.threat_type_tok = tok::TAC_SKEWER;
+            return ti;
+        }
+
+        // 4) Hanging piece: undefended or attacked by strictly cheaper piece
+        int hang_sq = -1, hang_val = 0;
+        for (int s = 0; s < 64; ++s) {
+            uint8_t p = sq[s];
+            if (!is_color(p, me) || ptype(p) == 6) continue;
+            if (!is_attacked(s, !me)) continue;
+            int v = piece_val_pawns(p);
+            int ma = min_attacker_val(s, !me);
+            if ((!is_attacked(s, me) || ma < v) && v > hang_val) {
+                hang_val = v;
+                hang_sq = s;
+            }
+        }
+        if (hang_sq >= 0) {
+            ti.threat_sq_tok = static_cast<uint16_t>(tok::THREAT_BASE + hang_sq);
+            ti.threat_type_tok = tok::TAC_HANG;
+            return ti;
+        }
+
+        ti.threat_sq_tok = find_threat_sq();
+        ti.threat_type_tok = tok::TAC_NONE;
+        return ti;
+    }
+
+    static float qsearch_material(const ChessBoard& b, int depth, float alpha, float beta) {
+        float stand_pat = static_cast<float>(b.material_diff_stm());
+        if (depth <= 0) return stand_pat;
+        if (stand_pat >= beta) return beta;
+        if (stand_pat > alpha) alpha = stand_pat;
+
+        auto legal = b.generate_legal();
+        if (legal.empty()) return b.in_check(b.white_to_move) ? -100.0f : 0.0f;
+
+        std::vector<std::pair<int, Move>> caps;
+        caps.reserve(legal.size());
+        for (const auto& m : legal) {
+            if ((m.flags & 3) != 0 || m.promo != 0) caps.push_back({b.mvv_lva_score(m), m});
+        }
+        if (caps.empty()) return stand_pat;
+        std::sort(caps.begin(), caps.end(), [](const auto& a, const auto& c) { return a.first > c.first; });
+
+        for (const auto& [sc, m] : caps) {
+            (void)sc;
+            ChessBoard nb = b;
+            nb.make_move(m);
+            float score = -qsearch_material(nb, depth - 1, -beta, -alpha);
+            if (score >= beta) return beta;
+            if (score > alpha) alpha = score;
+        }
+        return alpha;
+    }
+
+    uint16_t classify_trade(const Move& m) const {
+        const bool me = white_to_move;
+        const bool is_cap = (m.flags & 3) != 0;
+        const bool is_tact = is_cap || m.promo != 0;
+        ChessBoard nb = *this;
+        nb.make_move(m);
+        if (is_tact) {
+            int mat_before = material_diff_stm();
+            float q_after = -qsearch_material(nb, 4, -1e9f, 1e9f);
+            float gain = q_after - static_cast<float>(mat_before);
+            if (is_cap && !nb.is_attacked(m.to, !me) && gain >= 0.5f) return tok::TRD_TAKE_FREE;
+            if (gain >= 0.5f) return tok::TRD_GOOD;
+            if (gain <= -0.5f) return tok::TRD_BAD;
+            return tok::TRD_EQ;
+        }
+        if (in_check(me)) return tok::TRD_EVADE;
+        int fpt = ptype(sq[m.from]);
+        int fv = piece_val_pawns(sq[m.from]);
+        if (fpt != 6 && is_attacked(m.from, !me)) {
+            bool was_bad = !is_attacked(m.from, me) || min_attacker_val(m.from, !me) < fv;
+            if (was_bad) {
+                bool now_atk = nb.is_attacked(m.to, !me);
+                bool now_safe = !now_atk || (nb.is_attacked(m.to, me) && nb.min_attacker_val(m.to, !me) >= fv);
+                if (now_safe) return tok::TRD_EVADE;
+            }
+        }
+        for (int s = 0; s < 64; ++s) {
+            if (s == m.from) continue;
+            uint8_t p = sq[s];
+            if (!is_color(p, me) || ptype(p) == 6) continue;
+            if (!is_attacked(s, !me)) continue;
+            int v = piece_val_pawns(p);
+            bool was_bad = !is_attacked(s, me) || min_attacker_val(s, !me) < v;
+            if (!was_bad) continue;
+            if (!nb.is_attacked(s, !me) || nb.is_attacked(s, me)) return tok::TRD_DEFEND;
+        }
+        return tok::TRD_QUIET;
+    }
+
     int static_eval_move_1ply(const Move& m) const {
         static constexpr int kVal[7] = {0, 1, 3, 3, 5, 9, 0};
         int score = 0;
@@ -1082,17 +1565,23 @@ static inline float quantize_absmax_i8(const float* x, int32_t in_dim, int32_t i
 // 4. BitLinear I2 2-bit Packed Layer (Shared by Trainer Export & Engine)
 // ============================================================================
 struct BitLinear {
+    bool    is_1bit = false;
     int32_t in_dim  = 0;
     int32_t in_pad  = 0;
     int32_t out_dim = 0;
     float   w_scale = 1.0f;
     AlignedVec<uint8_t> packed;
+    AlignedVec<uint8_t> packed_1b;
+    std::vector<float>  row_scales;
 
     void pack_from_ternary(const int8_t* w_row_major, int32_t in_d, int32_t out_d, float scale) {
+        is_1bit = false;
         in_dim = in_d;
         in_pad = ((in_d + 127) / 128) * 128;
         out_dim = out_d;
         w_scale = scale;
+        packed_1b.resize(0);
+        row_scales.clear();
 
         size_t row_bytes = static_cast<size_t>(in_pad / 4);
         packed.resize(static_cast<size_t>(out_dim) * row_bytes, 0);
@@ -1130,7 +1619,56 @@ struct BitLinear {
         pack_from_ternary(trit.data(), in_d, out_d, gamma);
     }
 
-    size_t memory_bytes() const { return packed.bytes(); }
+    void pack_from_fp32_1bit(const float* w_fp32, int32_t in_d, int32_t out_d) {
+        is_1bit = true;
+        in_dim = in_d;
+        in_pad = ((in_d + 127) / 128) * 128;
+        out_dim = out_d;
+        w_scale = 1.0f;
+        packed.resize(0);
+        size_t row_bytes = static_cast<size_t>(in_pad / 8);
+        packed_1b.resize(static_cast<size_t>(out_dim) * row_bytes, 0);
+        row_scales.resize(static_cast<size_t>(out_dim), 1e-6f);
+        for (int32_t m = 0; m < out_dim; ++m) {
+            const float* wr = w_fp32 + static_cast<size_t>(m) * in_dim;
+            double abs_sum = 0.0;
+            for (int32_t k = 0; k < in_dim; ++k) abs_sum += std::fabs(wr[k]);
+            row_scales[m] = std::max(1e-6f, static_cast<float>(abs_sum / static_cast<double>(in_dim)));
+            uint8_t* dst = packed_1b.ptr() + static_cast<size_t>(m) * row_bytes;
+            for (int32_t k = 0; k < in_dim; ++k) {
+                if (wr[k] >= 0.0f) dst[k >> 3] |= static_cast<uint8_t>(1u << (k & 7));
+            }
+        }
+    }
+
+    size_t memory_bytes() const { return is_1bit ? (packed_1b.bytes() + row_scales.size() * sizeof(float)) : packed.bytes(); }
+
+    void write_bin_1b(std::ostream& os) const {
+        os.write(reinterpret_cast<const char*>(&in_dim), sizeof(int32_t));
+        os.write(reinterpret_cast<const char*>(&out_dim), sizeof(int32_t));
+        os.write(reinterpret_cast<const char*>(row_scales.data()),
+                 static_cast<std::streamsize>(row_scales.size() * sizeof(float)));
+        uint64_t sz = packed_1b.bytes();
+        os.write(reinterpret_cast<const char*>(&sz), sizeof(uint64_t));
+        if (sz > 0) os.write(reinterpret_cast<const char*>(packed_1b.ptr()), static_cast<std::streamsize>(sz));
+    }
+
+    bool read_bin_1b(std::istream& is) {
+        is_1bit = true;
+        packed.resize(0);
+        if (!is.read(reinterpret_cast<char*>(&in_dim), sizeof(int32_t))) return false;
+        if (!is.read(reinterpret_cast<char*>(&out_dim), sizeof(int32_t))) return false;
+        if (in_dim <= 0 || out_dim <= 0) return false;
+        row_scales.resize(static_cast<size_t>(out_dim));
+        if (!is.read(reinterpret_cast<char*>(row_scales.data()),
+                     static_cast<std::streamsize>(row_scales.size() * sizeof(float)))) return false;
+        uint64_t sz = 0;
+        if (!is.read(reinterpret_cast<char*>(&sz), sizeof(uint64_t))) return false;
+        in_pad = ((in_dim + 127) / 128) * 128;
+        if (sz != static_cast<uint64_t>(out_dim) * static_cast<uint64_t>(in_pad / 8)) return false;
+        packed_1b.resize(static_cast<size_t>(sz), 0);
+        return static_cast<bool>(is.read(reinterpret_cast<char*>(packed_1b.ptr()), static_cast<std::streamsize>(sz)));
+    }
 
     void write_bin(std::ostream& os) const {
         os.write(reinterpret_cast<const char*>(&in_dim), sizeof(int32_t));
@@ -1225,9 +1763,96 @@ struct BitLinear {
 #endif
     }
 
+    template <int B>
+    void forward_quantized_1b_range(const int8_t* qx_base, int32_t qx_stride,
+                                    const int32_t* x_sums, const float* x_scales,
+                                    float* out_base, int32_t m0, int32_t m1) const {
+        const size_t row_bytes = static_cast<size_t>(in_pad / 8);
+        const int32_t n_chunks32 = in_pad / 32;
+        const int32_t full_bytes = in_dim / 8;
+        const int32_t rem_bits = in_dim & 7;
+        // Pad positions [in_dim..in_pad) have qx=0, so their bit value cancels identically.
+        (void)full_bytes; (void)rem_bits;
+#if BITLOOP_HAS_AVX2
+        const __m256i shuf = _mm256_setr_epi8(
+            0,0,0,0,0,0,0,0, 1,1,1,1,1,1,1,1, 2,2,2,2,2,2,2,2, 3,3,3,3,3,3,3,3);
+        const __m256i bit_mask = _mm256_setr_epi8(
+            1,2,4,8,16,32,64,-128, 1,2,4,8,16,32,64,-128,
+            1,2,4,8,16,32,64,-128, 1,2,4,8,16,32,64,-128);
+        const __m256i zero = _mm256_setzero_si256();
+        const __m256i ones_u8 = _mm256_set1_epi8(1);
+#if !BITLOOP_HAS_AVXVNNI
+        const __m256i ones16 = _mm256_set1_epi16(1);
+#endif
+        for (int32_t m = m0; m < m1; ++m) {
+            __m256i acc[B];
+            for (int b = 0; b < B; ++b) acc[b] = _mm256_setzero_si256();
+            const uint8_t* wptr = packed_1b.ptr() + static_cast<size_t>(m) * row_bytes;
+            for (int32_t c = 0; c < n_chunks32; ++c, wptr += 4) {
+                uint32_t w4 = 0;
+                std::memcpy(&w4, wptr, sizeof(uint32_t));
+                const __m256i rep = _mm256_shuffle_epi8(_mm256_set1_epi32(static_cast<int32_t>(w4)), shuf);
+                const __m256i is_zero = _mm256_cmpeq_epi8(_mm256_and_si256(rep, bit_mask), zero);
+                const __m256i mask01 = _mm256_andnot_si256(is_zero, ones_u8);
+                const int32_t xoff = c * 32;
+                for (int b = 0; b < B; ++b) {
+                    const __m256i xv = _mm256_load_si256(
+                        reinterpret_cast<const __m256i*>(qx_base + static_cast<size_t>(b) * qx_stride + xoff));
+#if BITLOOP_HAS_AVXVNNI
+                    acc[b] = _mm256_dpbusd_avx_epi32(acc[b], mask01, xv);
+#else
+                    acc[b] = _mm256_add_epi32(acc[b], _mm256_madd_epi16(_mm256_maddubs_epi16(mask01, xv), ones16));
+#endif
+                }
+            }
+            const float rs = row_scales[m];
+            for (int b = 0; b < B; ++b) {
+                int32_t dot = 2 * hsum_epi32(acc[b]) - x_sums[b];
+                out_base[static_cast<size_t>(b) * out_dim + m] = static_cast<float>(dot) * (x_scales[b] * rs);
+            }
+        }
+#else
+        (void)n_chunks32;
+        for (int32_t m = m0; m < m1; ++m) {
+            int32_t acc[B] = {};
+            const uint8_t* wptr = packed_1b.ptr() + static_cast<size_t>(m) * row_bytes;
+            for (int32_t k = 0; k < in_dim; ++k) {
+                int32_t bit = (wptr[k >> 3] >> (k & 7)) & 1;
+                if (bit) {
+                    for (int b = 0; b < B; ++b) acc[b] += qx_base[static_cast<size_t>(b) * qx_stride + k];
+                }
+            }
+            const float rs = row_scales[m];
+            for (int b = 0; b < B; ++b) {
+                int32_t dot = 2 * acc[b] - x_sums[b];
+                out_base[static_cast<size_t>(b) * out_dim + m] = static_cast<float>(dot) * (x_scales[b] * rs);
+            }
+        }
+#endif
+    }
+
     void forward_quantized(ThreadPool& pool, const int8_t* qx, int32_t qx_stride,
                            const int32_t* x_sums, const float* x_scales,
                            int32_t B, float* out_batch) const {
+        if (is_1bit) {
+            for (int32_t b0 = 0; b0 < B; b0 += 4) {
+                int32_t cur = std::min(4, B - b0);
+                const int8_t* qptr = qx + static_cast<size_t>(b0) * qx_stride;
+                const int32_t* sptr = x_sums + b0;
+                const float* scptr = x_scales + b0;
+                float* optr = out_batch + static_cast<size_t>(b0) * out_dim;
+                pool.run([&](int tid, int nt) {
+                    int32_t m0 = (out_dim * tid) / nt;
+                    int32_t m1 = (out_dim * (tid + 1)) / nt;
+                    if (m0 >= m1) return;
+                    if (cur == 1)      forward_quantized_1b_range<1>(qptr, qx_stride, sptr, scptr, optr, m0, m1);
+                    else if (cur == 2) forward_quantized_1b_range<2>(qptr, qx_stride, sptr, scptr, optr, m0, m1);
+                    else if (cur == 3) forward_quantized_1b_range<3>(qptr, qx_stride, sptr, scptr, optr, m0, m1);
+                    else               forward_quantized_1b_range<4>(qptr, qx_stride, sptr, scptr, optr, m0, m1);
+                });
+            }
+            return;
+        }
         for (int32_t b0 = 0; b0 < B; b0 += 4) {
             int32_t cur = std::min(4, B - b0);
             float deq[4];
@@ -1284,6 +1909,45 @@ inline bool load_bld(const std::string& path, std::vector<BldSample>& samples) {
     if (count > 0) {
         is.read(reinterpret_cast<char*>(samples.data()),
                 static_cast<std::streamsize>(count * sizeof(BldSample)));
+    }
+    return static_cast<bool>(is);
+}
+
+// ============================================================================
+// 5b. Gen-3 Binary Dataset (.bld) Format: magic "BLD3" + uint64 count + uint16[count][100]
+// ============================================================================
+struct BldSampleV3 {
+    uint16_t tokens[tok::SEQ_LEN_V3] = {};
+};
+
+inline bool save_bld_v3(const std::string& path, const std::vector<BldSampleV3>& samples) {
+    std::ofstream os(path, std::ios::binary);
+    if (!os) return false;
+    const char magic[4] = {'B', 'L', 'D', '3'};
+    uint64_t count = samples.size();
+    os.write(magic, 4);
+    os.write(reinterpret_cast<const char*>(&count), sizeof(uint64_t));
+    if (count > 0) {
+        os.write(reinterpret_cast<const char*>(samples.data()),
+                 static_cast<std::streamsize>(count * sizeof(BldSampleV3)));
+    }
+    return static_cast<bool>(os);
+}
+
+inline bool load_bld_v3(const std::string& path, std::vector<BldSampleV3>& samples) {
+    std::ifstream is(path, std::ios::binary | std::ios::ate);
+    if (!is) return false;
+    auto file_size = is.tellg();
+    is.seekg(0, std::ios::beg);
+    char magic[4] = {};
+    uint64_t count = 0;
+    if (!is.read(magic, 4) || std::memcmp(magic, "BLD3", 4) != 0) return false;
+    if (!is.read(reinterpret_cast<char*>(&count), sizeof(uint64_t))) return false;
+    if (static_cast<uint64_t>(file_size) != 12ULL + count * sizeof(BldSampleV3)) return false;
+    samples.resize(static_cast<size_t>(count));
+    if (count > 0) {
+        is.read(reinterpret_cast<char*>(samples.data()),
+                static_cast<std::streamsize>(count * sizeof(BldSampleV3)));
     }
     return static_cast<bool>(is);
 }

@@ -1,6 +1,7 @@
-// pgn_to_bld.cpp — Multi-PGN -> BL-Lang 96-token BLD1 converter (100% C++17)
+// pgn_to_bld.cpp — Multi-PGN -> BL-Lang Gen-3 100-token BLD3 converter (100% C++17)
 // Supports [SetUp "1"] / [FEN], [%clk], game-level dedup, 95/5 game-level split,
-// Fisher-Yates train shuffle, <THREAT_SQ>, <CAND> c1 c2, and detailed statistics.
+// Fisher-Yates train shuffle, <POS_EVAL>, <THREAT_TYPE>, <THREAT_SQ>, <TRADE>,
+// <CAND> c1 c2, and detailed statistics.
 //
 // Usage:
 //   ./pgn_to_bld <in1.pgn> [in2.pgn ...] --out-train <train.bld> --out-val <val.bld> [--max-games N] [--seed S]
@@ -46,6 +47,9 @@ struct RawPly {
     uint16_t c1_tok = tok::UNK;
     uint16_t c2_tok = tok::UNK;
     uint16_t threat_tok = tok::THREAT_NONE;
+    uint16_t tac_type_tok = tok::TAC_NONE;
+    uint16_t pos_eval_tok = tok::POS_BASE + 5;
+    uint16_t trade_tok = tok::TRD_QUIET;
     uint16_t elo_tok = tok::ELO_BASE + 3;
     uint16_t clk_tok = tok::CLK_OK;
     uint16_t t_tok = tok::T_FAST;
@@ -56,7 +60,7 @@ struct RawPly {
 
 struct ParsedGame {
     std::string dedup_key;
-    std::vector<BldSample> samples;
+    std::vector<BldSampleV3> samples;
     size_t file_idx = 0;
 };
 
@@ -272,7 +276,11 @@ static ParsedGame parse_game(const PgnHeaders& hdr, const std::string& movetext,
         rp.move_tok = m_tok;
         rp.c1_tok = swap_cand ? alt_tok : m_tok;
         rp.c2_tok = swap_cand ? m_tok : alt_tok;
-        rp.threat_tok = board.find_threat_sq();
+        auto threat = board.detect_tactical_threat();
+        rp.threat_tok = threat.threat_sq_tok;
+        rp.tac_type_tok = threat.threat_type_tok;
+        rp.pos_eval_tok = tok::pos_cp_to_tok(board.positional_eval_cp());
+        rp.trade_tok = board.classify_trade(mv);
         rp.elo_tok = tok::elo_to_tok(board.white_to_move ? hdr.white_elo : hdr.black_elo);
         rp.clk_tok = tok::CLK_OK;
         rp.t_tok = fallback_think_bin(board, mv, legal.size());
@@ -294,25 +302,29 @@ static ParsedGame parse_game(const PgnHeaders& hdr, const std::string& movetext,
     pg.samples.reserve(plies.size());
     for (size_t idx = 0; idx < plies.size(); ++idx) {
         const RawPly& rp = plies[idx];
-        BldSample s;
+        BldSampleV3 s;
         rp.board_before.encode_input(rp.elo_tok, rp.clk_tok, rp.last4, s.tokens);
-        s.tokens[78] = rp.t_tok;
-        s.tokens[79] = rp.r_tok;
-        s.tokens[80] = rp.tag_tok;
-        s.tokens[81] = rp.threat_tok;
-        s.tokens[82] = tok::CAND;
-        s.tokens[83] = rp.c1_tok;
-        s.tokens[84] = rp.c2_tok;
-        s.tokens[85] = rp.eval_tok;
-        s.tokens[86] = tok::PV;
+        s.tokens[tok::T_TGT_IDX_V3]     = rp.t_tok;
+        s.tokens[tok::R_TGT_IDX_V3]     = rp.r_tok;
+        s.tokens[tok::TAG_TGT_IDX_V3]   = rp.tag_tok;
+        s.tokens[tok::POS_EVAL_IDX_V3]  = rp.pos_eval_tok;
+        s.tokens[tok::TAC_TYPE_IDX_V3]  = rp.tac_type_tok;
+        s.tokens[tok::THREAT_SQ_IDX_V3] = rp.threat_tok;
+        s.tokens[tok::TRADE_IDX_V3]     = rp.trade_tok;
+        s.tokens[tok::CAND_POS_V3]      = tok::CAND;
+        s.tokens[tok::CAND1_V3]         = rp.c1_tok;
+        s.tokens[tok::CAND2_V3]         = rp.c2_tok;
+        s.tokens[tok::EVAL_V3]          = rp.eval_tok;
+        s.tokens[tok::PV_POS_V3]        = tok::PV;
         for (int k = 0; k < 4; ++k) {
-            s.tokens[87 + k] = (idx + k < plies.size()) ? plies[idx + k].move_tok : tok::EOS;
+            s.tokens[tok::M1_PV_V3 + k] = (idx + k < plies.size()) ? plies[idx + k].move_tok : tok::EOS;
         }
-        s.tokens[91] = tok::THINK_CLOSE;
-        s.tokens[92] = tok::MOVE_TOK;
-        s.tokens[93] = rp.move_tok;
-        s.tokens[94] = tok::EOS;
-        s.tokens[95] = tok::PAD;
+        s.tokens[tok::THINK_CLOSE_V3] = tok::THINK_CLOSE;
+        s.tokens[tok::MOVE_POS_V3]    = tok::MOVE_TOK;
+        s.tokens[tok::MOVE_TGT_V3]    = rp.move_tok;
+        s.tokens[tok::EOS_V3]         = tok::EOS;
+        s.tokens[98]                  = tok::PAD;
+        s.tokens[99]                  = tok::PAD;
         pg.samples.push_back(s);
     }
     return pg;
@@ -408,7 +420,7 @@ int main(int argc, char** argv) {
     std::vector<size_t> order(unique_games.size());
     for (size_t i = 0; i < order.size(); ++i) order[i] = i;
     std::mt19937 rng(seed);
-    std::vector<BldSample> train_samples, val_samples;
+    std::vector<BldSampleV3> train_samples, val_samples;
     size_t train_games = 0, val_games = 0;
 
     if (!out_val.empty()) {
@@ -432,23 +444,32 @@ int main(int argc, char** argv) {
         }
     }
 
-    if (!save_bld(out_train, train_samples)) {
+    if (!save_bld_v3(out_train, train_samples)) {
         std::cerr << "Failed to write " << out_train << "\n";
         return 1;
     }
-    if (!out_val.empty() && !save_bld(out_val, val_samples)) {
+    if (!out_val.empty() && !save_bld_v3(out_val, val_samples)) {
         std::cerr << "Failed to write " << out_val << "\n";
         return 1;
     }
 
     std::array<size_t, 7> elo_cnt{};
     std::array<size_t, 5> t_cnt{};
-    auto accum_dist = [&](const std::vector<BldSample>& vs) {
+    std::array<size_t, 6> tac_cnt{};
+    std::array<size_t, 7> trd_cnt{};
+    std::array<size_t, 11> pos_cnt{};
+    auto accum_dist = [&](const std::vector<BldSampleV3>& vs) {
         for (const auto& s : vs) {
             int ei = int(s.tokens[70]) - int(tok::ELO_BASE);
             if (ei >= 0 && ei < 7) ++elo_cnt[ei];
-            int ti = int(s.tokens[78]) - int(tok::T_BASE);
+            int ti = int(s.tokens[tok::T_TGT_IDX_V3]) - int(tok::T_BASE);
             if (ti >= 0 && ti < 5) ++t_cnt[ti];
+            int ci = int(s.tokens[tok::TAC_TYPE_IDX_V3]) - int(tok::TAC_BASE);
+            if (ci >= 0 && ci < 6) ++tac_cnt[ci];
+            int ri = int(s.tokens[tok::TRADE_IDX_V3]) - int(tok::TRD_BASE);
+            if (ri >= 0 && ri < 7) ++trd_cnt[ri];
+            int pi = int(s.tokens[tok::POS_EVAL_IDX_V3]) - int(tok::POS_BASE);
+            if (pi >= 0 && pi < 11) ++pos_cnt[pi];
         }
     };
     accum_dist(train_samples);
@@ -456,7 +477,7 @@ int main(int argc, char** argv) {
     size_t total_smp = train_samples.size() + val_samples.size();
 
     std::cout << std::fixed << std::setprecision(2);
-    std::cout << "=== Per-File PGN Conversion Stats ===\n";
+    std::cout << "=== Per-File PGN Conversion Stats (BLD3, SEQ_LEN=" << tok::SEQ_LEN_V3 << ") ===\n";
     for (const auto& fs : stats) {
         double rate = fs.total_san > 0 ? (100.0 * double(fs.valid_san) / double(fs.total_san)) : 0.0;
         std::cout << "  " << fs.path
@@ -473,14 +494,32 @@ int main(int argc, char** argv) {
     std::cout << "\n=== <ELO_BIN> Distribution ===\n";
     for (int i = 0; i < 7; ++i) {
         double pct = total_smp ? (100.0 * double(elo_cnt[i]) / double(total_smp)) : 0.0;
-        std::cout << "  " << std::left << std::setw(8) << tok::token_name(uint16_t(tok::ELO_BASE + i))
+        std::cout << "  " << std::left << std::setw(14) << tok::token_name(uint16_t(tok::ELO_BASE + i))
                   << std::right << std::setw(8) << elo_cnt[i] << " (" << std::setw(5) << pct << "%)\n";
     }
     std::cout << "\n=== <T_BIN> Distribution ===\n";
     for (int i = 0; i < 5; ++i) {
         double pct = total_smp ? (100.0 * double(t_cnt[i]) / double(total_smp)) : 0.0;
-        std::cout << "  " << std::left << std::setw(8) << tok::token_name(uint16_t(tok::T_BASE + i))
+        std::cout << "  " << std::left << std::setw(14) << tok::token_name(uint16_t(tok::T_BASE + i))
                   << std::right << std::setw(8) << t_cnt[i] << " (" << std::setw(5) << pct << "%)\n";
+    }
+    std::cout << "\n=== <THREAT_TYPE> Distribution ===\n";
+    for (int i = 0; i < 6; ++i) {
+        double pct = total_smp ? (100.0 * double(tac_cnt[i]) / double(total_smp)) : 0.0;
+        std::cout << "  " << std::left << std::setw(14) << tok::token_name(uint16_t(tok::TAC_BASE + i))
+                  << std::right << std::setw(8) << tac_cnt[i] << " (" << std::setw(5) << pct << "%)\n";
+    }
+    std::cout << "\n=== <TRADE> Distribution ===\n";
+    for (int i = 0; i < 7; ++i) {
+        double pct = total_smp ? (100.0 * double(trd_cnt[i]) / double(total_smp)) : 0.0;
+        std::cout << "  " << std::left << std::setw(14) << tok::token_name(uint16_t(tok::TRD_BASE + i))
+                  << std::right << std::setw(8) << trd_cnt[i] << " (" << std::setw(5) << pct << "%)\n";
+    }
+    std::cout << "\n=== <POS_EVAL> Distribution ===\n";
+    for (int i = 0; i < 11; ++i) {
+        double pct = total_smp ? (100.0 * double(pos_cnt[i]) / double(total_smp)) : 0.0;
+        std::cout << "  " << std::left << std::setw(14) << tok::token_name(uint16_t(tok::POS_BASE + i))
+                  << std::right << std::setw(8) << pos_cnt[i] << " (" << std::setw(5) << pct << "%)\n";
     }
     return 0;
 }

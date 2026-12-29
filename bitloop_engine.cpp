@@ -23,7 +23,7 @@ namespace bitloop {
 struct HybridBlock {
     bool is_gqa = false;
     int32_t d_model = 0, d_ff = 0, n_heads = 0, n_kv_heads = 0, head_dim = 0;
-    std::vector<float> norm_attn, norm_ffn;
+    std::vector<float> norm_attn, norm_ffn, rel_bias;
     BitLinear w_q, w_k, w_v, w_o, w_gate_alpha;
     BitLinear w_ff_gate, w_ff_up, w_ff_down;
 
@@ -61,10 +61,31 @@ struct HybridBlock {
         n_heads = cfg.n_heads;
         n_kv_heads = cfg.n_kv_heads;
         head_dim = cfg.head_dim();
+        rel_bias.clear();
         if (!read_f32_vec(is, norm_attn) || !read_f32_vec(is, norm_ffn)) return false;
         if (!w_q.read_bin(is) || !w_k.read_bin(is) || !w_v.read_bin(is) || !w_o.read_bin(is)) return false;
         if (!is_gqa && !w_gate_alpha.read_bin(is)) return false;
         if (!w_ff_gate.read_bin(is) || !w_ff_up.read_bin(is) || !w_ff_down.read_bin(is)) return false;
+        return true;
+    }
+
+    bool read_bl18(std::istream& is, bool gqa, const ModelConfig& cfg) {
+        is_gqa = gqa;
+        d_model = cfg.d_model;
+        d_ff = cfg.d_ff;
+        n_heads = cfg.n_heads;
+        n_kv_heads = cfg.n_kv_heads;
+        head_dim = cfg.head_dim();
+        if (!read_f32_vec(is, norm_attn) || !read_f32_vec(is, norm_ffn)) return false;
+        if (is_gqa) {
+            if (!read_f32_vec(is, rel_bias)) return false;
+            if (rel_bias.size() != static_cast<size_t>(n_heads) * 15 * 15) return false;
+        } else {
+            rel_bias.clear();
+        }
+        if (!w_q.read_bin_1b(is) || !w_k.read_bin_1b(is) || !w_v.read_bin_1b(is) || !w_o.read_bin_1b(is)) return false;
+        if (!is_gqa && !w_gate_alpha.read_bin_1b(is)) return false;
+        if (!w_ff_gate.read_bin_1b(is) || !w_ff_up.read_bin_1b(is) || !w_ff_down.read_bin_1b(is)) return false;
         return true;
     }
 
@@ -149,8 +170,9 @@ struct BitLoopModel {
     Workspace ws;
 
     bool is_gen2 = false;
-    std::vector<float> rank_emb; // [8 * d_model] for Gen-2 (BL16)
-    std::vector<float> file_emb; // [8 * d_model] for Gen-2 (BL16)
+    bool is_gen3 = false;
+    std::vector<float> rank_emb; // [8 * d_model] for Gen-2/Gen-3 (BL16/BL18)
+    std::vector<float> file_emb; // [8 * d_model] for Gen-2/Gen-3 (BL16/BL18)
     AlignedVec<int8_t> embed_q8;
     std::vector<float> embed_scales;
     std::vector<HybridBlock> prelude, core, coda;
@@ -216,8 +238,9 @@ struct BitLoopModel {
         if (!is) return false;
         char magic[4] = {};
         if (!is.read(magic, 4)) return false;
-        if (std::memcmp(magic, "BL15", 4) == 0) is_gen2 = false;
-        else if (std::memcmp(magic, "BL16", 4) == 0) is_gen2 = true;
+        if (std::memcmp(magic, "BL15", 4) == 0) { is_gen2 = false; is_gen3 = false; }
+        else if (std::memcmp(magic, "BL16", 4) == 0) { is_gen2 = true; is_gen3 = false; }
+        else if (std::memcmp(magic, "BL18", 4) == 0) { is_gen2 = true; is_gen3 = true; }
         else return false;
         if (!is.read(reinterpret_cast<char*>(&cfg), sizeof(ModelConfig))) return false;
         if (cfg.vocab_size <= 0 || cfg.d_model <= 0 || cfg.d_ff <= 0 || cfg.n_heads <= 0 ||
@@ -227,7 +250,7 @@ struct BitLoopModel {
 
         pool.init(cfg.num_threads);
         ws.max_batch = 0;
-        ws.ensure(cfg, tok::SEQ_LEN);
+        ws.ensure(cfg, is_gen3 ? tok::SEQ_LEN_V3 : tok::SEQ_LEN);
 
         size_t emb_n = static_cast<size_t>(cfg.vocab_size) * cfg.d_model;
         embed_q8.resize(emb_n);
@@ -245,19 +268,25 @@ struct BitLoopModel {
         }
 
         prelude.resize(cfg.prelude_layers);
-        for (int32_t i = 0; i < cfg.prelude_layers; ++i)
-            if (!prelude[i].read_bl15(is, false, cfg)) return false;
+        for (int32_t i = 0; i < cfg.prelude_layers; ++i) {
+            bool ok = is_gen3 ? prelude[i].read_bl18(is, false, cfg) : prelude[i].read_bl15(is, false, cfg);
+            if (!ok) return false;
+        }
         core.resize(cfg.core_layers);
-        for (int32_t i = 0; i < cfg.core_layers; ++i)
-            if (!core[i].read_bl15(is, cfg.is_gqa_layer(i), cfg)) return false;
+        for (int32_t i = 0; i < cfg.core_layers; ++i) {
+            bool ok = is_gen3 ? core[i].read_bl18(is, cfg.is_gqa_layer(i), cfg) : core[i].read_bl15(is, cfg.is_gqa_layer(i), cfg);
+            if (!ok) return false;
+        }
         coda.resize(cfg.coda_layers);
-        for (int32_t i = 0; i < cfg.coda_layers; ++i)
-            if (!coda[i].read_bl15(is, false, cfg)) return false;
-        if (!w_inject.read_bin(is)) return false;
+        for (int32_t i = 0; i < cfg.coda_layers; ++i) {
+            bool ok = is_gen3 ? coda[i].read_bl18(is, false, cfg) : coda[i].read_bl15(is, false, cfg);
+            if (!ok) return false;
+        }
+        if (!(is_gen3 ? w_inject.read_bin_1b(is) : w_inject.read_bin(is))) return false;
         if (!read_f32_vec(is, final_norm)) return false;
         mtp_adapters.resize(cfg.mtp_heads);
         for (int32_t m = 0; m < cfg.mtp_heads; ++m)
-            if (!mtp_adapters[m].read_bin(is)) return false;
+            if (!(is_gen3 ? mtp_adapters[m].read_bin_1b(is) : mtp_adapters[m].read_bin(is))) return false;
 
         allocate_states();
         return true;
@@ -383,6 +412,11 @@ struct BitLoopModel {
 #endif
                             { for (int32_t i = 0; i < Hd; ++i) dot += qh[i] * kt[i]; }
                             float s = dot * inv_sqrt_hd;
+                            if (!blk.rel_bias.empty() && pos < 64 && t < 64) {
+                                int32_t dr = (pos >> 3) - (t >> 3) + 7;
+                                int32_t dc = (pos & 7) - (t & 7) + 7;
+                                s += blk.rel_bias[(h * 15 + dr) * 15 + dc];
+                            }
                             scores[t] = s;
                             if (s > max_s) max_s = s;
                         }
@@ -701,7 +735,7 @@ struct BitLoopModel {
         size_t inj_b = w_inject.memory_bytes(), emb_b = embed_q8.bytes();
         auto mb = [](size_t bytes) { return static_cast<double>(bytes) / (1024.0 * 1024.0); };
         std::cout << std::fixed << std::setprecision(2);
-        std::cout << "=== Memory Footprint (I2 2-bit Packed + INT8 Tied Embed) ===\n";
+        std::cout << "=== Memory Footprint (" << (is_gen3 ? "1-bit Packed" : "I2 2-bit Packed") << " + INT8 Tied Embed) ===\n";
         std::cout << "  Prelude (" << cfg.prelude_layers << "L):          " << mb(pre_b) << " MB\n";
         std::cout << "  Looped Core (" << cfg.core_layers << "L):      " << mb(core_b) << " MB\n";
         std::cout << "  Input Inject (1x):     " << mb(inj_b) << " MB\n";
@@ -727,7 +761,10 @@ struct SearchResult {
     uint16_t r_tok = tok::R2;
     int32_t loops_used = 2;
     uint16_t tag_tok = tok::TAG_QUIET;
+    uint16_t pos_eval_tok = tok::POS_BASE + 5;
+    uint16_t tac_type_tok = tok::TAC_NONE;
     uint16_t threat_tok = tok::THREAT_NONE;
+    uint16_t trade_tok = tok::TRD_QUIET;
     uint16_t c1_tok = tok::UNK;
     uint16_t c2_tok = tok::UNK;
     uint16_t eval_tok = tok::EV_BASE + 5;
@@ -800,44 +837,12 @@ static float opp_king_edge_dist(const ChessBoard& b) {
     return 0.0f;
 }
 
-static inline int piece_val(uint8_t p) {
-    static constexpr int kVal[7] = {0, 1, 3, 3, 5, 9, 100};
-    return kVal[ChessBoard::ptype(p)];
-}
-
 static inline int mvv_lva_score(const ChessBoard& b, const Move& m) {
-    int victim = (m.flags & 2) ? 1 : piece_val(b.sq[m.to]);
-    int promo_gain = m.promo ? (piece_val(m.promo) - 1) : 0;
-    int attacker = piece_val(b.sq[m.from]);
-    return 10 * (victim + promo_gain) - attacker;
+    return b.mvv_lva_score(m);
 }
 
-static float qsearch_material(ChessBoard& b, int depth, float alpha, float beta) {
-    float stand_pat = static_cast<float>(b.material_diff_stm());
-    if (depth <= 0) return stand_pat;
-    if (stand_pat >= beta) return beta;
-    if (stand_pat > alpha) alpha = stand_pat;
-
-    auto legal = b.generate_legal();
-    if (legal.empty()) return b.in_check(b.white_to_move) ? -100.0f : 0.0f;
-
-    std::vector<std::pair<int, Move>> caps;
-    caps.reserve(legal.size());
-    for (const auto& m : legal) {
-        if ((m.flags & 3) != 0 || m.promo != 0) caps.push_back({mvv_lva_score(b, m), m});
-    }
-    if (caps.empty()) return stand_pat;
-    std::sort(caps.begin(), caps.end(), [](const auto& a, const auto& c) { return a.first > c.first; });
-
-    for (const auto& [sc, m] : caps) {
-        (void)sc;
-        ChessBoard nb = b;
-        nb.make_move(m);
-        float score = -qsearch_material(nb, depth - 1, -beta, -alpha);
-        if (score >= beta) return beta;
-        if (score > alpha) alpha = score;
-    }
-    return alpha;
+static inline float qsearch_material(ChessBoard& b, int depth, float alpha, float beta) {
+    return ChessBoard::qsearch_material(b, depth, alpha, beta);
 }
 
 static std::vector<MoveProb> select_puct_candidates(const ChessBoard& board,
@@ -1209,7 +1214,7 @@ static void run_puct_search(BitLoopModel& model, const ChessBoard& root_board,
     }
     res.nodes_used = std::max(1, sims);
 
-    // Root selection: shortest proven winning mate first, else highest qsearch-backed Q avoiding proven losses
+    // Root selection: shortest proven winning mate first, else Q + 0.18*prior + 0.08*visit_ratio avoiding proven losses
     int fc = nodes[0].first_child, nc = nodes[0].n_children;
     if (nc <= 0) return;
     int best_c = -1;
@@ -1220,10 +1225,17 @@ static void run_puct_search(BitLoopModel& model, const ChessBoard& root_board,
         }
     }
     if (best_c < 0) {
+        int total_root_visits = 0;
+        for (int c = fc; c < fc + nc; ++c) total_root_visits += nodes[c].visits;
+        float inv_v = 1.0f / static_cast<float>(std::max(1, total_root_visits));
+        float best_sc = -1e30f;
         for (int c = fc; c < fc + nc; ++c) {
             if (nodes[c].visits <= 0 || nodes[c].mate_score <= -50.0f) continue;
-            if (best_c < 0 || child_q(c) > child_q(best_c) + 1e-4f ||
-                (std::fabs(child_q(c) - child_q(best_c)) <= 1e-4f && nodes[c].visits > nodes[best_c].visits)) {
+            float sc = child_q(c) + 0.18f * nodes[c].prior + 0.08f * (static_cast<float>(nodes[c].visits) * inv_v);
+            if (best_c < 0 || sc > best_sc + 1e-5f ||
+                (std::fabs(sc - best_sc) <= 1e-5f && (nodes[c].visits > nodes[best_c].visits ||
+                 (nodes[c].visits == nodes[best_c].visits && nodes[c].prior > nodes[best_c].prior)))) {
+                best_sc = sc;
                 best_c = c;
             }
         }
@@ -1320,13 +1332,31 @@ static SearchResult infer_position(BitLoopModel& model, const ChessBoard& board,
     res.tag_tok = pick_candidate(model, main_h.data(), tag_cands);
     model.forward_tokens({res.tag_tok}, pos++, res.loops_used, false, main_h, mtp_h); // 80: <TAG>
 
+    if (model.is_gen3) {
+        std::vector<uint16_t> pos_cands, tac_cands, trd_cands;
+        for (uint16_t id = tok::POS_BASE; id < tok::POS_BASE + 11; ++id) pos_cands.push_back(id);
+        for (uint16_t id = tok::TAC_BASE; id < tok::TAC_BASE + 6; ++id) tac_cands.push_back(id);
+        for (uint16_t id = tok::TRD_BASE; id < tok::TRD_BASE + 7; ++id) trd_cands.push_back(id);
+        res.pos_eval_tok = pick_candidate(model, main_h.data(), pos_cands);
+        model.forward_tokens({res.pos_eval_tok}, pos++, res.loops_used, false, main_h, mtp_h); // 81: <POS_EVAL>
+        res.tac_type_tok = pick_candidate(model, main_h.data(), tac_cands);
+        model.forward_tokens({res.tac_type_tok}, pos++, res.loops_used, false, main_h, mtp_h); // 82: <THREAT_TYPE>
+    }
+
     std::vector<uint16_t> threat_cands;
     threat_cands.reserve(65);
     for (uint16_t id = tok::THREAT_BASE; id <= tok::THREAT_NONE; ++id) threat_cands.push_back(id);
     res.threat_tok = pick_candidate(model, main_h.data(), threat_cands);
-    model.forward_tokens({res.threat_tok}, pos++, res.loops_used, false, main_h, mtp_h); // 81: <THREAT_SQ>
+    model.forward_tokens({res.threat_tok}, pos++, res.loops_used, false, main_h, mtp_h); // 81 (Gen1/2) or 83 (Gen3): <THREAT_SQ>
 
-    model.forward_tokens({tok::CAND}, pos++, res.loops_used, false, main_h, mtp_h); // 82: <CAND>
+    if (model.is_gen3) {
+        std::vector<uint16_t> trd_cands;
+        for (uint16_t id = tok::TRD_BASE; id < tok::TRD_BASE + 7; ++id) trd_cands.push_back(id);
+        res.trade_tok = pick_candidate(model, main_h.data(), trd_cands);
+        model.forward_tokens({res.trade_tok}, pos++, res.loops_used, false, main_h, mtp_h); // 84: <TRADE>
+    }
+
+    model.forward_tokens({tok::CAND}, pos++, res.loops_used, false, main_h, mtp_h); // <CAND>
     res.c1_tok = pick_candidate(model, main_h.data(), mv_cands);
     model.forward_tokens({res.c1_tok}, pos++, res.loops_used, false, main_h, mtp_h); // 83: c1
 
@@ -1464,8 +1494,16 @@ static SearchResult infer_position(BitLoopModel& model, const ChessBoard& board,
 
     std::ostringstream ts;
     ts << "<thinking> " << tok::token_name(res.t_tok) << " " << tok::token_name(res.r_tok)
-       << " " << tok::token_name(res.tag_tok) << " " << tok::token_name(res.threat_tok)
-       << " <CAND> " << tok::token_name(res.c1_tok) << " " << tok::token_name(res.c2_tok)
+       << " " << tok::token_name(res.tag_tok);
+    if (model.is_gen3) {
+        ts << " " << tok::token_name(res.pos_eval_tok)
+           << " " << tok::token_name(res.tac_type_tok)
+           << " " << tok::token_name(res.threat_tok)
+           << " " << tok::token_name(res.trade_tok);
+    } else {
+        ts << " " << tok::token_name(res.threat_tok);
+    }
+    ts << " <CAND> " << tok::token_name(res.c1_tok) << " " << tok::token_name(res.c2_tok)
        << " " << tok::token_name(res.eval_tok) << " <PV>";
     for (int k = 0; k < 4; ++k) ts << " " << tok::token_name(pv_toks[k]);
     ts << " </thinking>";
@@ -1866,6 +1904,33 @@ static bool verify_kernels(ThreadPool& pool) {
         }
     }
 
+    // 1-bit XNOR-Net BitLinear exactness check (512x1408, B=4)
+    const int32_t B1_IN = 512, B1_OUT = 1408;
+    std::vector<float> w1_fp32(static_cast<size_t>(B1_OUT) * B1_IN);
+    for (auto& v : w1_fp32) v = xdist(rng);
+    BitLinear bl1;
+    bl1.pack_from_fp32_1bit(w1_fp32.data(), B1_IN, B1_OUT);
+    AlignedVec<int8_t> qx1(static_cast<size_t>(B) * bl1.in_pad);
+    int32_t xs1[B]; float xsc1[B];
+    for (int32_t b = 0; b < B; ++b) {
+        std::vector<float> x(B1_IN);
+        for (int32_t i = 0; i < B1_IN; ++i) x[i] = xdist(rng);
+        xsc1[b] = quantize_absmax_i8(x.data(), B1_IN, bl1.in_pad, qx1.ptr() + static_cast<size_t>(b) * bl1.in_pad, xs1[b]);
+    }
+    std::vector<float> y1(static_cast<size_t>(B) * B1_OUT, 0.0f);
+    bl1.forward_quantized(pool, qx1.ptr(), bl1.in_pad, xs1, xsc1, B, y1.data());
+    float max_1b_err = 0.0f;
+    for (int32_t b = 0; b < B; ++b) {
+        const int8_t* xp = qx1.ptr() + static_cast<size_t>(b) * bl1.in_pad;
+        for (int32_t r = 0; r < B1_OUT; ++r) {
+            int32_t acc = 0;
+            const float* wr = w1_fp32.data() + static_cast<size_t>(r) * B1_IN;
+            for (int32_t c = 0; c < B1_IN; ++c) acc += (wr[c] >= 0.0f ? 1 : -1) * int32_t(xp[c]);
+            float want = static_cast<float>(acc) * (xsc1[b] * bl1.row_scales[r]);
+            max_1b_err = std::max(max_1b_err, std::fabs(want - y1[static_cast<size_t>(b) * B1_OUT + r]));
+        }
+    }
+
     ModelConfig sc;
     sc.vocab_size = 512; sc.d_model = 768; sc.d_ff = 256; sc.window_size = 16;
     sc.max_loops = 1; sc.num_threads = pool.size();
@@ -1894,10 +1959,11 @@ static bool verify_kernels(ThreadPool& pool) {
         float xv = float(i) * 0.1f, r = std::exp(xv);
         exp_err = std::max(exp_err, std::fabs(fast_exp_scalar(xv) - r) / r);
     }
-    bool ok = (max_err < 1e-4f) && (lm_err < 1e-4f) && (exp_err < 1e-5f);
+    bool ok = (max_err < 1e-4f) && (max_1b_err < 1e-4f) && (lm_err < 1e-4f) && (exp_err < 1e-5f);
     std::cout << "=== Kernel Exactness Check ===\n"
               << "  SIMD Backend: " << simd_backend_name() << "\n"
-              << "  BitLinear 768x2048 (B=4, +-127): Max Err = " << std::scientific << max_err << " -> " << (max_err < 1e-4f ? "PASS" : "FAIL") << "\n"
+              << "  BitLinear 768x2048 (B=4, I2): Max Err = " << std::scientific << max_err << " -> " << (max_err < 1e-4f ? "PASS" : "FAIL") << "\n"
+              << "  BitLinear 512x1408 (B=4, 1-bit): Max Err = " << max_1b_err << " -> " << (max_1b_err < 1e-4f ? "PASS" : "FAIL") << "\n"
               << "  lm_head 512x768 (B=4, -128/+127): Max Err = " << lm_err << " -> " << (lm_err < 1e-4f ? "PASS" : "FAIL") << "\n"
               << "  fast_exp [-20,20] Max Rel Err = " << exp_err << std::fixed << " -> " << (exp_err < 1e-5f ? "PASS" : "FAIL") << "\n\n";
     return ok;
