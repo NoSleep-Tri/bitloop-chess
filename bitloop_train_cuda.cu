@@ -24,6 +24,7 @@
 #include <iostream>
 #include <random>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 using namespace bitloop;
@@ -466,11 +467,11 @@ __global__ void k_rope(float* vec, int32_t B, int32_t T, int32_t n_heads, int32_
 static constexpr int32_t kGlaChunk = 2;
 static inline int32_t gla_n_ckpts(int32_t T) { return (T + kGlaChunk - 1) / kGlaChunk + 1; }
 
-// GLA forward with CHUNK=2 FP16 checkpoints: 4x less VRAM/traffic than C=1 FP32, O(1) recompute in bwd, 32 warps/SM.
-template <int32_t HD>
+// GLA forward with CHUNK=2 checkpoints (FP16 when --fp16 for 4x less VRAM/traffic, FP32 when !fp16 for exact grad-check).
+template <int32_t HD, typename TS>
 __global__ void k_gla_fwd_col(const float* q, const float* k, const float* v, const float* alpha,
-                              const __half* S_init, int32_t S_init_stride_b, int32_t S_init_off,
-                              __half* S_ckpt, float* attn_out,
+                              const TS* S_init, int32_t S_init_stride_b, int32_t S_init_off,
+                              TS* S_ckpt, float* attn_out,
                               const int32_t* r_thinks, int32_t r_idx,
                               int32_t B, int32_t T, int32_t H, float inv_sqrt_hd) {
     int32_t bh = blockIdx.x;
@@ -487,22 +488,25 @@ __global__ void k_gla_fwd_col(const float* q, const float* k, const float* v, co
     float r_S[HD];
     const size_t hd2 = static_cast<size_t>(HD) * HD;
     const int32_t n_ck = (T + 1) / 2 + 1;
-    __half* s_b = S_ckpt + static_cast<size_t>(b) * n_ck * H * hd2;
+    TS* s_b = S_ckpt + static_cast<size_t>(b) * n_ck * H * hd2;
 
     if (S_init) {
-        const __half* si = S_init + static_cast<size_t>(b) * S_init_stride_b + S_init_off + static_cast<size_t>(h) * hd2;
+        const TS* si = S_init + static_cast<size_t>(b) * S_init_stride_b + S_init_off + static_cast<size_t>(h) * hd2;
         #pragma unroll
         for (int32_t i = 0; i < HD; ++i) {
-            float val = __half2float(si[i * HD + j]);
-            r_S[i] = val;
-            s_b[static_cast<size_t>(h) * hd2 + i * HD + j] = si[i * HD + j];
+            TS sv = si[i * HD + j];
+            if constexpr (std::is_same_v<TS, __half>) r_S[i] = __half2float(sv);
+            else r_S[i] = sv;
+            s_b[static_cast<size_t>(h) * hd2 + i * HD + j] = sv;
         }
     } else {
-        __half hz = __float2half_rn(0.0f);
+        TS z;
+        if constexpr (std::is_same_v<TS, __half>) z = __float2half_rn(0.0f);
+        else z = 0.0f;
         #pragma unroll
         for (int32_t i = 0; i < HD; ++i) {
             r_S[i] = 0.0f;
-            s_b[static_cast<size_t>(h) * hd2 + i * HD + j] = hz;
+            s_b[static_cast<size_t>(h) * hd2 + i * HD + j] = z;
         }
     }
 
@@ -515,22 +519,25 @@ __global__ void k_gla_fwd_col(const float* q, const float* k, const float* v, co
         float oj = 0.0f;
         bool save_ck = ((t & 1) == 1) || (t == T - 1);
         int32_t ck_slot = (t + 2) >> 1;
-        __half* s_dst = save_ck ? (s_b + (static_cast<size_t>(ck_slot) * H + h) * hd2) : nullptr;
+        TS* s_dst = save_ck ? (s_b + (static_cast<size_t>(ck_slot) * H + h) * hd2) : nullptr;
         #pragma unroll
         for (int32_t i = 0; i < HD; ++i) {
             float val = d_sigmoid(ah[i]) * r_S[i] + kh[i] * vj;
             r_S[i] = val;
-            if (save_ck) s_dst[i * HD + j] = __float2half_rn(fminf(65504.0f, fmaxf(-65504.0f, val)));
+            if (save_ck) {
+                if constexpr (std::is_same_v<TS, __half>) s_dst[i * HD + j] = __float2half_rn(fminf(65504.0f, fmaxf(-65504.0f, val)));
+                else s_dst[i * HD + j] = val;
+            }
             oj += qh[i] * val;
         }
         attn_out[off + j] = oj * inv_sqrt_hd;
     }
 }
 
-// GLA backward with CHUNK=2 FP16 checkpoints: zero O(C^2) loop, 1 warp/head, 0 smem bloat -> max occupancy.
-template <int32_t HD>
+// GLA backward with CHUNK=2 checkpoints: zero O(C^2) loop, 1 warp/head, 0 smem bloat -> max occupancy.
+template <int32_t HD, typename TS>
 __global__ void k_gla_bwd_col(const float* q, const float* k, const float* v, const float* alpha,
-                              const __half* S_ckpt, const float* d_attn,
+                              const TS* S_ckpt, const float* d_attn,
                               const float* dS_final, float* dS_init_out,
                               float* dq, float* dk, float* dv, float* dalpha,
                               const int32_t* r_thinks, int32_t r_idx,
@@ -561,7 +568,7 @@ __global__ void k_gla_bwd_col(const float* q, const float* k, const float* v, co
     float r_dS[HD];
     const size_t hd2 = static_cast<size_t>(HD) * HD;
     const int32_t n_ck = (T + 1) / 2 + 1;
-    const __half* s_b = S_ckpt + static_cast<size_t>(b) * n_ck * H * hd2;
+    const TS* s_b = S_ckpt + static_cast<size_t>(b) * n_ck * H * hd2;
 
     if (dS_final && active) {
         const float* df = dS_final + (static_cast<size_t>(b) * H + h) * hd2;
@@ -589,13 +596,17 @@ __global__ void k_gla_bwd_col(const float* q, const float* k, const float* v, co
         float v0j = (active && is_odd) ? v[off0 + j] : 0.0f;
         float goj = active ? (d_attn[off + j] * inv_sqrt_hd) : 0.0f;
         float r_dv = 0.0f;
-        const __half* S_ck = s_b + (static_cast<size_t>(t >> 1) * H + h) * hd2;
+        const TS* S_ck = s_b + (static_cast<size_t>(t >> 1) * H + h) * hd2;
         __syncthreads();
 
         #pragma unroll
         for (int32_t i = 0; i < HD; ++i) {
             float dec = s_dec[i], ki = s_k[i], qi = s_q[i];
-            float sp = active ? __half2float(S_ck[i * HD + j]) : 0.0f;
+            float sp = 0.0f;
+            if (active) {
+                if constexpr (std::is_same_v<TS, __half>) sp = __half2float(S_ck[i * HD + j]);
+                else sp = S_ck[i * HD + j];
+            }
             if (is_odd && active) sp = s_dec0[i] * sp + s_k0[i] * v0j;
             float sc = dec * sp + ki * vj;
             float dsv = r_dS[i] + qi * goj;
@@ -639,28 +650,30 @@ __global__ void k_gla_bwd_col(const float* q, const float* k, const float* v, co
     }
 }
 
+template <typename TS>
 static void launch_gla_fwd(const float* q, const float* k, const float* v, const float* alpha,
-                           const __half* S_init, int32_t s_stride, int32_t s_off,
-                           __half* S_hist, float* attn_out,
+                           const TS* S_init, int32_t s_stride, int32_t s_off,
+                           TS* S_hist, float* attn_out,
                            const int32_t* r_thinks, int32_t r_idx,
                            int32_t B, int32_t T, int32_t H, int32_t Hd, float inv_sqrt_hd) {
-    if (Hd == 64) k_gla_fwd_col<64><<<B * H, 64>>>(q, k, v, alpha, S_init, s_stride, s_off, S_hist, attn_out, r_thinks, r_idx, B, T, H, inv_sqrt_hd);
-    else if (Hd == 32) k_gla_fwd_col<32><<<B * H, 32>>>(q, k, v, alpha, S_init, s_stride, s_off, S_hist, attn_out, r_thinks, r_idx, B, T, H, inv_sqrt_hd);
-    else if (Hd == 16) k_gla_fwd_col<16><<<B * H, 16>>>(q, k, v, alpha, S_init, s_stride, s_off, S_hist, attn_out, r_thinks, r_idx, B, T, H, inv_sqrt_hd);
-    else if (Hd == 8) k_gla_fwd_col<8><<<B * H, 8>>>(q, k, v, alpha, S_init, s_stride, s_off, S_hist, attn_out, r_thinks, r_idx, B, T, H, inv_sqrt_hd);
+    if (Hd == 64) k_gla_fwd_col<64, TS><<<B * H, 64>>>(q, k, v, alpha, S_init, s_stride, s_off, S_hist, attn_out, r_thinks, r_idx, B, T, H, inv_sqrt_hd);
+    else if (Hd == 32) k_gla_fwd_col<32, TS><<<B * H, 32>>>(q, k, v, alpha, S_init, s_stride, s_off, S_hist, attn_out, r_thinks, r_idx, B, T, H, inv_sqrt_hd);
+    else if (Hd == 16) k_gla_fwd_col<16, TS><<<B * H, 16>>>(q, k, v, alpha, S_init, s_stride, s_off, S_hist, attn_out, r_thinks, r_idx, B, T, H, inv_sqrt_hd);
+    else if (Hd == 8) k_gla_fwd_col<8, TS><<<B * H, 8>>>(q, k, v, alpha, S_init, s_stride, s_off, S_hist, attn_out, r_thinks, r_idx, B, T, H, inv_sqrt_hd);
     else { std::cerr << "Unsupported GLA head_dim=" << Hd << "\n"; std::exit(1); }
 }
 
+template <typename TS>
 static void launch_gla_bwd(const float* q, const float* k, const float* v, const float* alpha,
-                           const __half* S_hist, const float* d_attn,
+                           const TS* S_hist, const float* d_attn,
                            const float* dS_final, float* dS_init_out,
                            float* dq, float* dk, float* dv, float* dalpha,
                            const int32_t* r_thinks, int32_t r_idx,
                            int32_t B, int32_t T, int32_t H, int32_t Hd, float inv_sqrt_hd) {
-    if (Hd == 64) k_gla_bwd_col<64><<<B * H, 64>>>(q, k, v, alpha, S_hist, d_attn, dS_final, dS_init_out, dq, dk, dv, dalpha, r_thinks, r_idx, B, T, H, inv_sqrt_hd);
-    else if (Hd == 32) k_gla_bwd_col<32><<<B * H, 32>>>(q, k, v, alpha, S_hist, d_attn, dS_final, dS_init_out, dq, dk, dv, dalpha, r_thinks, r_idx, B, T, H, inv_sqrt_hd);
-    else if (Hd == 16) k_gla_bwd_col<16><<<B * H, 32>>>(q, k, v, alpha, S_hist, d_attn, dS_final, dS_init_out, dq, dk, dv, dalpha, r_thinks, r_idx, B, T, H, inv_sqrt_hd);
-    else if (Hd == 8) k_gla_bwd_col<8><<<B * H, 32>>>(q, k, v, alpha, S_hist, d_attn, dS_final, dS_init_out, dq, dk, dv, dalpha, r_thinks, r_idx, B, T, H, inv_sqrt_hd);
+    if (Hd == 64) k_gla_bwd_col<64, TS><<<B * H, 64>>>(q, k, v, alpha, S_hist, d_attn, dS_final, dS_init_out, dq, dk, dv, dalpha, r_thinks, r_idx, B, T, H, inv_sqrt_hd);
+    else if (Hd == 32) k_gla_bwd_col<32, TS><<<B * H, 32>>>(q, k, v, alpha, S_hist, d_attn, dS_final, dS_init_out, dq, dk, dv, dalpha, r_thinks, r_idx, B, T, H, inv_sqrt_hd);
+    else if (Hd == 16) k_gla_bwd_col<16, TS><<<B * H, 32>>>(q, k, v, alpha, S_hist, d_attn, dS_final, dS_init_out, dq, dk, dv, dalpha, r_thinks, r_idx, B, T, H, inv_sqrt_hd);
+    else if (Hd == 8) k_gla_bwd_col<8, TS><<<B * H, 32>>>(q, k, v, alpha, S_hist, d_attn, dS_final, dS_init_out, dq, dk, dv, dalpha, r_thinks, r_idx, B, T, H, inv_sqrt_hd);
     else { std::cerr << "Unsupported GLA head_dim=" << Hd << "\n"; std::exit(1); }
 }
 
@@ -1362,13 +1375,13 @@ struct DevBlockCache {
     int32_t B = 0, T = 0, pos_offset = 0, prefix_len = 0;
     float *x_in = nullptr, *inv_rms1 = nullptr;
     float *xe_qkv = nullptr, *q = nullptr, *k = nullptr, *v = nullptr, *alpha = nullptr;
-    float *q_rope = nullptr, *k_rope = nullptr, *gqa_p_f32 = nullptr;
+    float *q_rope = nullptr, *k_rope = nullptr, *gqa_p_f32 = nullptr, *S_hist_f32 = nullptr;
     __half *gqa_p_f16 = nullptr, *S_hist = nullptr;
     float *attn_out = nullptr, *xe_o = nullptr, *o_proj = nullptr, *x_mid = nullptr;
     float *inv_rms2 = nullptr, *xe_ff = nullptr;
     float *f_gate = nullptr, *f_up = nullptr, *f_act = nullptr, *xe_down = nullptr, *down = nullptr;
 
-    void alloc(bool gqa, const ModelConfig& cfg, int32_t batch, int32_t seq_t, int32_t pfx_len) {
+    void alloc(bool gqa, const ModelConfig& cfg, int32_t batch, int32_t seq_t, int32_t pfx_len, bool gla_f16) {
         free_all();
         is_gqa = gqa; B = batch; T = seq_t; prefix_len = pfx_len;
         const size_t BT = static_cast<size_t>(B) * T;
@@ -1381,7 +1394,9 @@ struct DevBlockCache {
         mal(&q, BTD); mal(&k, BT * kv_dim); mal(&v, BT * kv_dim);
         if (!is_gqa) {
             mal(&alpha, BTD);
-            CUDA_CHECK(cudaMalloc(&S_hist, static_cast<size_t>(B) * gla_n_ckpts(T) * H * Hd * Hd * sizeof(__half)));
+            size_t ssz = static_cast<size_t>(B) * gla_n_ckpts(T) * H * Hd * Hd;
+            if (gla_f16) CUDA_CHECK(cudaMalloc(&S_hist, ssz * sizeof(__half)));
+            else mal(&S_hist_f32, ssz);
         } else {
             mal(&q_rope, BTD); mal(&k_rope, BT * kv_dim);
             size_t psz = BT * H * W_pad;
@@ -1396,7 +1411,7 @@ struct DevBlockCache {
     void free_all() {
         auto fr = [](float*& p) { if (p) { cudaFree(p); p = nullptr; } };
         fr(x_in); fr(inv_rms1); fr(xe_qkv); fr(q); fr(k); fr(v); fr(alpha);
-        fr(q_rope); fr(k_rope); fr(gqa_p_f32);
+        fr(q_rope); fr(k_rope); fr(gqa_p_f32); fr(S_hist_f32);
         if (gqa_p_f16) { cudaFree(gqa_p_f16); gqa_p_f16 = nullptr; }
         if (S_hist) { cudaFree(S_hist); S_hist = nullptr; }
         fr(attn_out); fr(xe_o); fr(o_proj);
@@ -1433,7 +1448,7 @@ struct DevScratch {
     std::vector<std::vector<DevBlockCache>> core_a_c, core_b_c;
     std::vector<float*> dS_a, dK_a, dV_a; // [Ra * core_layers]
 
-    void alloc(const ModelConfig& cfg, int32_t batch, int32_t seq_len, int32_t phase_split, int32_t r_pre, int32_t m_loops) {
+    void alloc(const ModelConfig& cfg, int32_t batch, int32_t seq_len, int32_t phase_split, int32_t r_pre, int32_t m_loops, bool gla_f16 = true) {
         free_all();
         B = batch; T = seq_len - 1; Ta = std::min(T, phase_split); Tb = T - Ta;
         Ra = std::max(1, std::min(cfg.max_loops, r_pre));
@@ -1512,20 +1527,20 @@ struct DevScratch {
         CUDA_CHECK(cudaMallocHost(&h_gnorm_sq, sizeof(double)));
 
         pre_c.resize(cfg.prelude_layers);
-        for (int32_t i = 0; i < cfg.prelude_layers; ++i) pre_c[i].alloc(false, cfg, B, T, 0);
+        for (int32_t i = 0; i < cfg.prelude_layers; ++i) pre_c[i].alloc(false, cfg, B, T, 0, gla_f16);
         coda_c.resize(cfg.coda_layers);
-        for (int32_t i = 0; i < cfg.coda_layers; ++i) coda_c[i].alloc(false, cfg, B, T, 0);
+        for (int32_t i = 0; i < cfg.coda_layers; ++i) coda_c[i].alloc(false, cfg, B, T, 0, gla_f16);
 
         core_a_c.resize(Ra);
         for (int32_t r = 0; r < Ra; ++r) {
             core_a_c[r].resize(cfg.core_layers);
-            for (int32_t i = 0; i < cfg.core_layers; ++i) core_a_c[r][i].alloc(cfg.is_gqa_layer(i), cfg, B, Ta, 0);
+            for (int32_t i = 0; i < cfg.core_layers; ++i) core_a_c[r][i].alloc(cfg.is_gqa_layer(i), cfg, B, Ta, 0, gla_f16);
         }
         core_b_c.resize(max_Rb);
         for (int32_t r = 0; r < max_Rb; ++r) {
             core_b_c[r].resize(cfg.core_layers);
             if (Tb > 0) {
-                for (int32_t i = 0; i < cfg.core_layers; ++i) core_b_c[r][i].alloc(cfg.is_gqa_layer(i), cfg, B, Tb, Ta);
+                for (int32_t i = 0; i < cfg.core_layers; ++i) core_b_c[r][i].alloc(cfg.is_gqa_layer(i), cfg, B, Tb, Ta, gla_f16);
             }
         }
         dS_a.assign(static_cast<size_t>(Ra) * cfg.core_layers, nullptr);
@@ -1636,7 +1651,7 @@ static void dev_linear_bwd(cublasHandle_t cublas, DevLinear& lp, const float* xe
 
 static void dev_block_fwd(cublasHandle_t cublas, const DevBlock& blk, const ModelConfig& cfg,
                           const float* x_in, int32_t B, int32_t T, int32_t pos_offset,
-                          const __half* S_init, const float* k_prefix, const float* v_prefix, int32_t prefix_len,
+                          const __half* S_init, const float* S_init_f32, const float* k_prefix, const float* v_prefix, int32_t prefix_len,
                           float* x_out, DevBlockCache& c, DevScratch& ws, bool use_ste, int32_t bidir_prefix,
                           const int32_t* r_thinks, int32_t r_idx, bool use_fp16, StepProf* prof) {
     const int32_t BT = B * T, D = blk.d_model, H = blk.n_heads, Hd = blk.head_dim, kv_dim = blk.kv_dim, F = blk.d_ff;
@@ -1669,8 +1684,13 @@ static void dev_block_fwd(cublasHandle_t cublas, const DevBlock& blk, const Mode
         int32_t pc_nck = (prefix_len > 0) ? gla_n_ckpts(prefix_len) : 0;
         size_t s_stride = (prefix_len > 0) ? (static_cast<size_t>(pc_nck) * H * Hd * Hd) : 0;
         size_t s_off = (prefix_len > 0) ? (static_cast<size_t>(pc_nck - 1) * H * Hd * Hd) : 0;
-        launch_gla_fwd(c.q, c.k, c.v, c.alpha, S_init, static_cast<int32_t>(s_stride), static_cast<int32_t>(s_off),
-                       c.S_hist, c.attn_out, r_thinks, r_idx, B, T, H, Hd, inv_sqrt_hd);
+        if (c.S_hist_f32) {
+            launch_gla_fwd<float>(c.q, c.k, c.v, c.alpha, S_init_f32, static_cast<int32_t>(s_stride), static_cast<int32_t>(s_off),
+                                  c.S_hist_f32, c.attn_out, r_thinks, r_idx, B, T, H, Hd, inv_sqrt_hd);
+        } else {
+            launch_gla_fwd<__half>(c.q, c.k, c.v, c.alpha, S_init, static_cast<int32_t>(s_stride), static_cast<int32_t>(s_off),
+                                   c.S_hist, c.attn_out, r_thinks, r_idx, B, T, H, Hd, inv_sqrt_hd);
+        }
         if (prof) prof->stop(prof->gla_f);
     } else {
         if (prof) prof->start();
@@ -1768,8 +1788,13 @@ static void dev_block_bwd(cublasHandle_t cublas, DevBlock& blk, const ModelConfi
 
     if (!blk.is_gqa) {
         if (prof) prof->start();
-        launch_gla_bwd(c.q, c.k, c.v, c.alpha, c.S_hist, ws.d_attn, dS_final, dS_init_out,
-                       ws.dq, ws.dk, ws.dv, ws.dalpha, r_thinks, r_idx, B, T, H, Hd, inv_sqrt_hd);
+        if (c.S_hist_f32) {
+            launch_gla_bwd<float>(c.q, c.k, c.v, c.alpha, c.S_hist_f32, ws.d_attn, dS_final, dS_init_out,
+                                  ws.dq, ws.dk, ws.dv, ws.dalpha, r_thinks, r_idx, B, T, H, Hd, inv_sqrt_hd);
+        } else {
+            launch_gla_bwd<__half>(c.q, c.k, c.v, c.alpha, c.S_hist, ws.d_attn, dS_final, dS_init_out,
+                                   ws.dq, ws.dk, ws.dv, ws.dalpha, r_thinks, r_idx, B, T, H, Hd, inv_sqrt_hd);
+        }
         if (prof) prof->stop(prof->gla_b);
         dev_linear_bwd(cublas, blk.w_q, c.xe_qkv, ws.dq, BT, ws.d_xn1, 0.0f, ws, use_fp16, prof, false);
         dev_linear_bwd(cublas, blk.w_k, c.xe_qkv, ws.dk, BT, ws.d_xn1, 1.0f, ws, use_fp16, prof, true);
@@ -2143,7 +2168,7 @@ static float forward_backward_batch_gpu(cublasHandle_t cublas, DevModel& model, 
     k_embed_fwd<<<grid_for(BTD), 256>>>(ws.d_in_toks, model.embed.w, model.rank_emb.w, model.file_emb.w,
                                         ws.x, B, T, D, V, model.is_gen2 ? 1 : 0);
     for (int32_t i = 0; i < cfg.prelude_layers; ++i) {
-        dev_block_fwd(cublas, model.prelude[i], cfg, ws.x, B, T, 0, nullptr, nullptr, nullptr, 0, ws.dx_tmp, ws.pre_c[i], ws, use_ste, bp, nullptr, 0, use_fp16, prof);
+        dev_block_fwd(cublas, model.prelude[i], cfg, ws.x, B, T, 0, nullptr, nullptr, nullptr, nullptr, 0, ws.dx_tmp, ws.pre_c[i], ws, use_ste, bp, nullptr, 0, use_fp16, prof);
         std::swap(ws.x, ws.dx_tmp);
     }
     CUDA_CHECK(cudaMemcpyAsync(ws.e_anchor, ws.x, static_cast<size_t>(BTD) * sizeof(float), cudaMemcpyDeviceToDevice, 0));
@@ -2155,7 +2180,7 @@ static float forward_backward_batch_gpu(cublasHandle_t cublas, DevModel& model, 
     for (int32_t r = 0; r < Ra; ++r) {
         k_add_slice_2d_scaled<<<grid_for(static_cast<int64_t>(B) * TaD), 256>>>(ws.xa_buf, TaD, 0, ws.inj, T * D, 0, B, TaD, scale_a);
         for (int32_t i = 0; i < cfg.core_layers; ++i) {
-            dev_block_fwd(cublas, model.core[i], cfg, ws.xa_buf, B, Ta, 0, nullptr, nullptr, nullptr, 0, ws.xa_tmp, ws.core_a_c[r][i], ws, use_ste, bp, nullptr, 0, use_fp16, prof);
+            dev_block_fwd(cublas, model.core[i], cfg, ws.xa_buf, B, Ta, 0, nullptr, nullptr, nullptr, nullptr, 0, ws.xa_tmp, ws.core_a_c[r][i], ws, use_ste, bp, nullptr, 0, use_fp16, prof);
             std::swap(ws.xa_buf, ws.xa_tmp);
         }
     }
@@ -2183,9 +2208,10 @@ static float forward_backward_batch_gpu(cublasHandle_t cublas, DevModel& model, 
             for (int32_t i = 0; i < cfg.core_layers; ++i) {
                 const DevBlockCache& pc = ws.core_a_c[src_r][i];
                 const __half* si = model.core[i].is_gqa ? nullptr : pc.S_hist;
+                const float* si32 = model.core[i].is_gqa ? nullptr : pc.S_hist_f32;
                 const float* kp = model.core[i].is_gqa ? pc.k_rope : nullptr;
                 const float* vp = model.core[i].is_gqa ? pc.v : nullptr;
-                dev_block_fwd(cublas, model.core[i], cfg, ws.xb_in, br, Tb, Ta, si, kp, vp, Ta, ws.xb_tmp, ws.core_b_c[r][i], ws, use_ste, bp, ws.d_r_thinks, r, use_fp16, prof);
+                dev_block_fwd(cublas, model.core[i], cfg, ws.xb_in, br, Tb, Ta, si, si32, kp, vp, Ta, ws.xb_tmp, ws.core_b_c[r][i], ws, use_ste, bp, ws.d_r_thinks, r, use_fp16, prof);
                 std::swap(ws.xb_in, ws.xb_tmp);
             }
             k_phaseb_commit_fwd<<<grid_for(static_cast<int64_t>(br) * TbD), 256>>>(ws.xb_state, ws.xb_in, ws.d_r_thinks, r, br, TbD);
@@ -2195,7 +2221,7 @@ static float forward_backward_batch_gpu(cublasHandle_t cublas, DevModel& model, 
 
     // 5. Coda + Final Norm
     for (int32_t i = 0; i < cfg.coda_layers; ++i) {
-        dev_block_fwd(cublas, model.coda[i], cfg, ws.x, B, T, 0, nullptr, nullptr, nullptr, 0, ws.dx_tmp, ws.coda_c[i], ws, use_ste, bp, nullptr, 0, use_fp16, prof);
+        dev_block_fwd(cublas, model.coda[i], cfg, ws.x, B, T, 0, nullptr, nullptr, nullptr, nullptr, 0, ws.dx_tmp, ws.coda_c[i], ws, use_ste, bp, nullptr, 0, use_fp16, prof);
         std::swap(ws.x, ws.dx_tmp);
     }
     if (prof) prof->start();
@@ -2458,7 +2484,7 @@ static void forward_hidden_batch_gpu(cublasHandle_t cublas, DevModel& model, Dev
     k_embed_fwd<<<grid_for(BTD), 256>>>(ws.d_in_toks, model.embed.w, model.rank_emb.w, model.file_emb.w,
                                         ws.x, B, T, D, V, model.is_gen2 ? 1 : 0);
     for (int32_t i = 0; i < cfg.prelude_layers; ++i) {
-        dev_block_fwd(cublas, model.prelude[i], cfg, ws.x, B, T, 0, nullptr, nullptr, nullptr, 0, ws.dx_tmp, ws.pre_c[i], ws, true, bp, nullptr, 0, false, nullptr);
+        dev_block_fwd(cublas, model.prelude[i], cfg, ws.x, B, T, 0, nullptr, nullptr, nullptr, nullptr, 0, ws.dx_tmp, ws.pre_c[i], ws, true, bp, nullptr, 0, false, nullptr);
         std::swap(ws.x, ws.dx_tmp);
     }
     CUDA_CHECK(cudaMemcpyAsync(ws.e_anchor, ws.x, static_cast<size_t>(BTD) * sizeof(float), cudaMemcpyDeviceToDevice, 0));
@@ -2469,7 +2495,7 @@ static void forward_hidden_batch_gpu(cublasHandle_t cublas, DevModel& model, Dev
     for (int32_t r = 0; r < Ra; ++r) {
         k_add_slice_2d_scaled<<<grid_for(static_cast<int64_t>(B) * TaD), 256>>>(ws.xa_buf, TaD, 0, ws.inj, T * D, 0, B, TaD, scale_a);
         for (int32_t i = 0; i < cfg.core_layers; ++i) {
-            dev_block_fwd(cublas, model.core[i], cfg, ws.xa_buf, B, Ta, 0, nullptr, nullptr, nullptr, 0, ws.xa_tmp, ws.core_a_c[r][i], ws, true, bp, nullptr, 0, false, nullptr);
+            dev_block_fwd(cublas, model.core[i], cfg, ws.xa_buf, B, Ta, 0, nullptr, nullptr, nullptr, nullptr, 0, ws.xa_tmp, ws.core_a_c[r][i], ws, true, bp, nullptr, 0, false, nullptr);
             std::swap(ws.xa_buf, ws.xa_tmp);
         }
     }
@@ -2483,9 +2509,10 @@ static void forward_hidden_batch_gpu(cublasHandle_t cublas, DevModel& model, Dev
             for (int32_t i = 0; i < cfg.core_layers; ++i) {
                 const DevBlockCache& pc = ws.core_a_c[src_r][i];
                 const __half* si = model.core[i].is_gqa ? nullptr : pc.S_hist;
+                const float* si32 = model.core[i].is_gqa ? nullptr : pc.S_hist_f32;
                 const float* kp = model.core[i].is_gqa ? pc.k_rope : nullptr;
                 const float* vp = model.core[i].is_gqa ? pc.v : nullptr;
-                dev_block_fwd(cublas, model.core[i], cfg, ws.xb_in, B, Tb, Ta, si, kp, vp, Ta, ws.xb_tmp, ws.core_b_c[r][i], ws, true, bp, ws.d_r_thinks, r, false, nullptr);
+                dev_block_fwd(cublas, model.core[i], cfg, ws.xb_in, B, Tb, Ta, si, si32, kp, vp, Ta, ws.xb_tmp, ws.core_b_c[r][i], ws, true, bp, ws.d_r_thinks, r, false, nullptr);
                 std::swap(ws.xb_in, ws.xb_tmp);
             }
             k_phaseb_commit_fwd<<<grid_for(static_cast<int64_t>(B) * TbD), 256>>>(ws.xb_state, ws.xb_in, ws.d_r_thinks, r, B, TbD);
@@ -2494,7 +2521,7 @@ static void forward_hidden_batch_gpu(cublasHandle_t cublas, DevModel& model, Dev
     }
 
     for (int32_t i = 0; i < cfg.coda_layers; ++i) {
-        dev_block_fwd(cublas, model.coda[i], cfg, ws.x, B, T, 0, nullptr, nullptr, nullptr, 0, ws.dx_tmp, ws.coda_c[i], ws, true, bp, nullptr, 0, false, nullptr);
+        dev_block_fwd(cublas, model.coda[i], cfg, ws.x, B, T, 0, nullptr, nullptr, nullptr, nullptr, 0, ws.dx_tmp, ws.coda_c[i], ws, true, bp, nullptr, 0, false, nullptr);
         std::swap(ws.x, ws.dx_tmp);
     }
     k_rmsnorm_fwd<<<BT, 256>>>(ws.x, model.final_norm.w, ws.h_final, ws.inv_rms_f, BT, D, cfg.rms_eps);
@@ -2711,7 +2738,7 @@ static int run_grad_check_cuda(cublasHandle_t cublas, float label_smooth, float 
     cfg.gqa_every = 2; cfg.mtp_heads = 3; cfg.max_loops = 4;
 
     DevModel model; model.init(cfg, 7, true);
-    DevScratch ws; ws.alloc(cfg, 1, 14, 7, 2, 4);
+    DevScratch ws; ws.alloc(cfg, 1, 14, 7, 2, 4, false);
     const uint16_t seq[14] = {1, 5, 8, 12, 3, 7, 10, 14, 19, 22, 25, 21, 2, 0};
     const std::vector<uint16_t> test_legal = {15, 19, 20, 21, 22, 25};
 
@@ -2897,7 +2924,7 @@ int main(int argc, char** argv) {
               << " | params=" << total_params << "\n" << std::flush;
 
     DevScratch ws;
-    ws.alloc(model.cfg, batch, tok::SEQ_LEN_V3, tok::PHASE_SPLIT, tok::R_PREFILL, model.cfg.max_loops);
+    ws.alloc(model.cfg, batch, tok::SEQ_LEN_V3, tok::PHASE_SPLIT, tok::R_PREFILL, model.cfg.max_loops, use_fp16);
 
     std::vector<size_t> order(train_samples.size());
     for (size_t i = 0; i < order.size(); ++i) order[i] = i;
