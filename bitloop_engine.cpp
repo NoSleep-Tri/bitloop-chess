@@ -1586,6 +1586,9 @@ static SearchResult infer_v5_symbolic(BitLoopModel& model, const ChessBoard& boa
         if (q > q_best) q_best = q;
     }
 
+    auto last_h = [&](const std::vector<float>& h) {
+        return h.data() + (h.size() - static_cast<size_t>(model.cfg.d_model));
+    };
     int32_t pos = tok::IN_LEN_V5;
     model.forward_tokens({tok::SYM_D}, pos++, loops, false, main_h, mtp_h);
     std::unordered_set<uint16_t> tabu;
@@ -1598,7 +1601,7 @@ static SearchResult infer_v5_symbolic(BitLoopModel& model, const ChessBoard& boa
         allowed.reserve(mv_cands.size());
         for (uint16_t id : mv_cands) if (tabu.find(id) == tabu.end()) allowed.push_back(id);
         if (allowed.empty()) allowed = mv_cands;
-        model.score_candidates(main_h.data(), allowed, draft_logits);
+        model.score_candidates(last_h(main_h), allowed, draft_logits);
         uint16_t d_tok = allowed[argmax_idx(draft_logits)];
         Move d_mv = legal[0];
         for (size_t i = 0; i < legal.size(); ++i) if (mv_cands[i] == d_tok) { d_mv = legal[i]; break; }
@@ -1609,7 +1612,7 @@ static SearchResult infer_v5_symbolic(BitLoopModel& model, const ChessBoard& boa
         if (pos + 4 >= model.cfg.window_size) break;
         model.forward_tokens({d_tok, tok::SYM_R, rr.r_worst_tok, rr.c_tok}, pos, loops, false, main_h, mtp_h);
         pos += 4;
-        float p_halt = model.eval_p_halt(main_h.data());
+        float p_halt = model.eval_p_halt(last_h(main_h));
         int64_t el = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
         bool stopped = (stop_flag && stop_flag->load(std::memory_order_relaxed)) || (max_ms > 0 && el >= max_ms);
         bool keep_going = (rr.c_tok != tok::SYM_C0) && (round + 1 < kMaxRounds) && !stopped && (pos + 3 < model.cfg.window_size);
@@ -1629,7 +1632,7 @@ static SearchResult infer_v5_symbolic(BitLoopModel& model, const ChessBoard& boa
     }
 
     std::vector<float> mv_logits;
-    model.score_candidates(main_h.data(), mv_cands, mv_logits);
+    model.score_candidates(last_h(main_h), mv_cands, mv_logits);
     // Lightly suppress tabu blunder moves if safe alternatives exist
     if (!tabu.empty() && tabu.size() < mv_cands.size()) {
         for (size_t i = 0; i < mv_cands.size(); ++i) if (tabu.find(mv_cands[i]) != tabu.end()) mv_logits[i] -= 8.0f;
