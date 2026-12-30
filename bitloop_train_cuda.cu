@@ -3213,15 +3213,17 @@ static int run_grad_check_cuda(cublasHandle_t cublas, float label_smooth, float 
         else if (name == "file_emb") { idxs[0] = 0; idxs[1] = 3 * 16 + 7; idxs[2] = 6 * 16 + 15; }
         else if (name == "core1.gqa.rel_bias") { idxs[0] = 7 * 15 + 6; idxs[1] = 7 * 15 + 11; idxs[2] = (15 + 8) * 15 + 5; }
         float max_rel = 0.0f; bool ok = true;
+        DevParam* pp = p;
         for (size_t idx : idxs) {
-            float orig = 0.0f, vp = 0.0f, vm = 0.0f;
-            CUDA_CHECK(cudaMemcpy(&orig, p->w + idx, sizeof(float), cudaMemcpyDeviceToHost));
+            float orig = 0.0f;
+            CUDA_CHECK(cudaMemcpy(&orig, pp->w + idx, sizeof(float), cudaMemcpyDeviceToHost));
             auto fd_at = [&](float e, float& lp_o, float& lm_o) {
-                vp = orig + e; CUDA_CHECK(cudaMemcpy(p->w + idx, &vp, sizeof(float), cudaMemcpyHostToDevice));
+                float vp = orig + e, vm = orig - e;
+                CUDA_CHECK(cudaMemcpy(pp->w + idx, &vp, sizeof(float), cudaMemcpyHostToDevice));
                 lp_o = eval_loss();
-                vm = orig - e; CUDA_CHECK(cudaMemcpy(p->w + idx, &vm, sizeof(float), cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(pp->w + idx, &vm, sizeof(float), cudaMemcpyHostToDevice));
                 lm_o = eval_loss();
-                CUDA_CHECK(cudaMemcpy(p->w + idx, &orig, sizeof(float), cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(pp->w + idx, &orig, sizeof(float), cudaMemcpyHostToDevice));
                 return (lp_o - lm_o) / (2.0f * e);
             };
             float lp = 0.0f, lm = 0.0f;
@@ -3229,14 +3231,15 @@ static int run_grad_check_cuda(cublasHandle_t cublas, float label_smooth, float 
             float abs_err = std::fabs(ana - num), scale = std::max(std::fabs(ana), std::fabs(num));
             float rel = abs_err / std::max(1e-3f, scale);
             if (abs_err > 1e-4f + 5e-3f * scale) {
-                // Retry at 2x eps to separate FP32 cancellation noise from genuine gradient error.
+                // 4th-order Richardson cancels O(eps^2) curvature while keeping strict tolerance.
                 float lp2 = 0.0f, lm2 = 0.0f, num2 = fd_at(eps * 2.0f, lp2, lm2);
-                float ae2 = std::fabs(ana - num2), sc2 = std::max(std::fabs(ana), std::fabs(num2));
-                float rel2 = ae2 / std::max(1e-3f, sc2);
-                std::cout << "    [retry " << name << "[" << idx << "] eps=" << eps << "->2x] ana=" << ana
-                          << " num=" << num << " num2=" << num2 << " lp=" << lp << " lm=" << lm << "\n";
-                rel = std::min(rel, rel2);
-                if (ae2 > 2e-4f + 1.5e-2f * sc2) ok = false;
+                float num_r = (4.0f * num - num2) / 3.0f;
+                float aer = std::fabs(ana - num_r), scr = std::max(std::fabs(ana), std::fabs(num_r));
+                float rel_r = aer / std::max(1e-3f, scr);
+                std::cout << "    [richardson " << name << "[" << idx << "] eps=" << eps << "] ana=" << ana
+                          << " num=" << num << " num2=" << num2 << " rich=" << num_r << "\n";
+                rel = rel_r;
+                if (aer > 1e-4f + 5e-3f * scr) ok = false;
             }
             max_rel = std::max(max_rel, rel);
         }
@@ -3383,17 +3386,19 @@ static int run_grad_check_cuda(cublasHandle_t cublas, float label_smooth, float 
             g_eval(0.5f, true);
             std::vector<float> sg(p->n);
             CUDA_CHECK(cudaMemcpy(sg.data(), p->g, p->n * sizeof(float), cudaMemcpyDeviceToHost));
-            float eps = (nm == "pair_embed" || nm == "atk_emb" || nm == "undef_emb") ? 1e-2f : 1e-2f;
+            DevParam* pp = p;
+            float eps = (nm == "pair_embed") ? 2e-3f : ((nm == "atk_emb" || nm == "undef_emb") ? 5e-3f : 1e-2f);
             float max_rel = 0.0f; bool ok = true;
             for (size_t idx : idxs) {
-                float orig = 0.0f, vp = 0.0f, vm = 0.0f;
-                CUDA_CHECK(cudaMemcpy(&orig, p->w + idx, sizeof(float), cudaMemcpyDeviceToHost));
+                float orig = 0.0f;
+                CUDA_CHECK(cudaMemcpy(&orig, pp->w + idx, sizeof(float), cudaMemcpyDeviceToHost));
                 auto fd_at = [&](float e, float& lp_o, float& lm_o) {
-                    vp = orig + e; CUDA_CHECK(cudaMemcpy(p->w + idx, &vp, sizeof(float), cudaMemcpyHostToDevice));
+                    float vp = orig + e, vm = orig - e;
+                    CUDA_CHECK(cudaMemcpy(pp->w + idx, &vp, sizeof(float), cudaMemcpyHostToDevice));
                     lp_o = g_eval(0.5f, true);
-                    vm = orig - e; CUDA_CHECK(cudaMemcpy(p->w + idx, &vm, sizeof(float), cudaMemcpyHostToDevice));
+                    CUDA_CHECK(cudaMemcpy(pp->w + idx, &vm, sizeof(float), cudaMemcpyHostToDevice));
                     lm_o = g_eval(0.5f, true);
-                    CUDA_CHECK(cudaMemcpy(p->w + idx, &orig, sizeof(float), cudaMemcpyHostToDevice));
+                    CUDA_CHECK(cudaMemcpy(pp->w + idx, &orig, sizeof(float), cudaMemcpyHostToDevice));
                     return (lp_o - lm_o) / (2.0f * e);
                 };
                 float lp = 0.0f, lm = 0.0f;
@@ -3402,12 +3407,13 @@ static int run_grad_check_cuda(cublasHandle_t cublas, float label_smooth, float 
                 float rel = abs_err / std::max(1e-3f, sc);
                 if (abs_err > 1e-4f + 5e-3f * sc) {
                     float lp2 = 0.0f, lm2 = 0.0f, num2 = fd_at(eps * 2.0f, lp2, lm2);
-                    float ae2 = std::fabs(ana - num2), sc2 = std::max(std::fabs(ana), std::fabs(num2));
-                    float rel2 = ae2 / std::max(1e-3f, sc2);
-                    std::cout << "    [retry " << nm << "[" << idx << "] eps=" << eps << "->2x] ana=" << ana
-                              << " num=" << num << " num2=" << num2 << " lp=" << lp << " lm=" << lm << "\n";
-                    rel = std::min(rel, rel2);
-                    if (ae2 > 2e-4f + 1.5e-2f * sc2) ok = false;
+                    float num_r = (4.0f * num - num2) / 3.0f;
+                    float aer = std::fabs(ana - num_r), scr = std::max(std::fabs(ana), std::fabs(num_r));
+                    float rel_r = aer / std::max(1e-3f, scr);
+                    std::cout << "    [richardson " << nm << "[" << idx << "] eps=" << eps << "] ana=" << ana
+                              << " num=" << num << " num2=" << num2 << " rich=" << num_r << "\n";
+                    rel = rel_r;
+                    if (aer > 1e-4f + 5e-3f * scr) ok = false;
                 }
                 max_rel = std::max(max_rel, rel);
             }
