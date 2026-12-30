@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <iomanip>
 #include <iostream>
 #include <mutex>
@@ -29,6 +30,7 @@ using namespace bitloop;
 
 struct EngineReply {
     bool ok = false;
+    bool is_gen5 = false;
     uint64_t gen = 0;
     std::string bestmove;
     std::string ponder;
@@ -37,6 +39,8 @@ struct EngineReply {
     std::vector<std::string> pv;
     int depth = 0;
     int nodes = 0;
+    int score_cp = 0;
+    bool has_score = false;
     int time_ms = 0;
 };
 
@@ -87,8 +91,28 @@ struct UciPipe {
         rbuf.clear();
 
         if (!send_line("uci") || !wait_token("uciok")) { stop(); return false; }
+        send_line("setoption name Hash value 128");
+        send_line("setoption name Ponder value true");
         if (!send_line("isready") || !wait_token("readyok")) { stop(); return false; }
         return true;
+    }
+
+    void send_stop() {
+        std::lock_guard<std::mutex> lk(mu);
+        if (fd_w >= 0) send_line("stop");
+    }
+
+    void start_ponder(const std::vector<std::string>& moves) {
+        std::lock_guard<std::mutex> lk(mu);
+        if (fd_w < 0) return;
+        std::string pos = "position startpos";
+        if (!moves.empty()) {
+            pos += " moves";
+            for (const auto& m : moves) { pos.push_back(' '); pos += m; }
+        }
+        send_line("stop");
+        send_line(pos);
+        send_line("go ponder");
     }
 
     void stop() {
@@ -147,7 +171,28 @@ struct UciPipe {
         return false;
     }
 
-    EngineReply query_go(const std::vector<std::string>& moves, uint64_t gen) {
+    static void parse_thinking(const std::string& raw, EngineReply& rep) {
+        rep.thinking_raw = raw;
+        std::istringstream iss(raw);
+        std::string tok_s;
+        std::vector<std::string> toks;
+        while (iss >> tok_s) toks.push_back(tok_s);
+        if (toks.size() >= 3 && toks[0] == "<thinking>" && toks[1] == "<D>") {
+            rep.is_gen5 = true;
+            rep.c1 = toks[2];
+        } else if (toks.size() >= 10 && toks[0] == "<thinking>") {
+            // <thinking> <T_BIN> <Rx> <TAG> <THREAT> <CAND> c1 c2 <EVAL> <PV> m1..m4 </thinking>
+            rep.is_gen5 = false;
+            rep.t_bin = toks[1];
+            rep.r_tok = toks[2];
+            rep.tag = toks[3];
+            rep.threat = toks[4];
+            if (toks[5] == "<CAND>") { rep.c1 = toks[6]; rep.c2 = toks[7]; rep.eval_tok = toks[8]; }
+        }
+    }
+
+    EngineReply query_go(const std::vector<std::string>& moves, uint64_t gen,
+                         const std::function<void(const EngineReply&)>& live_cb = nullptr) {
         std::lock_guard<std::mutex> lk(mu);
         EngineReply rep;
         rep.gen = gen;
@@ -156,24 +201,13 @@ struct UciPipe {
             pos += " moves";
             for (const auto& m : moves) { pos.push_back(' '); pos += m; }
         }
-        if (!send_line(pos) || !send_line("go wtime 180000 btime 180000")) return rep;
+        if (!send_line("stop") || !send_line(pos) || !send_line("go wtime 180000 btime 180000")) return rep;
 
         std::string line;
         while (read_line(line)) {
             if (line.rfind("info string ", 0) == 0) {
-                rep.thinking_raw = line.substr(12);
-                std::istringstream iss(rep.thinking_raw);
-                std::string tok_s;
-                std::vector<std::string> toks;
-                while (iss >> tok_s) toks.push_back(tok_s);
-                // <thinking> <T_BIN> <Rx> <TAG> <THREAT> <CAND> c1 c2 <EVAL> <PV> m1..m4 </thinking>
-                if (toks.size() >= 10 && toks[0] == "<thinking>") {
-                    rep.t_bin = toks[1];
-                    rep.r_tok = toks[2];
-                    rep.tag = toks[3];
-                    rep.threat = toks[4];
-                    if (toks[5] == "<CAND>") { rep.c1 = toks[6]; rep.c2 = toks[7]; rep.eval_tok = toks[8]; }
-                }
+                parse_thinking(line.substr(12), rep);
+                if (live_cb) live_cb(rep);
             } else if (line.rfind("info depth ", 0) == 0) {
                 std::istringstream iss(line);
                 std::string k;
@@ -181,6 +215,7 @@ struct UciPipe {
                     if (k == "depth") iss >> rep.depth;
                     else if (k == "nodes") iss >> rep.nodes;
                     else if (k == "time") iss >> rep.time_ms;
+                    else if (k == "cp") { iss >> rep.score_cp; rep.has_score = true; }
                     else if (k == "pv") {
                         rep.pv.clear();
                         std::string pm;
@@ -188,6 +223,7 @@ struct UciPipe {
                         break;
                     }
                 }
+                if (live_cb) live_cb(rep);
             } else if (line.rfind("bestmove ", 0) == 0) {
                 std::istringstream iss(line);
                 std::string bm;
@@ -277,27 +313,41 @@ struct IdlePayload {
     EngineReply rep;
 };
 
+static void format_reply_panel(const EngineReply& rep, std::ostringstream& th) {
+    if (rep.is_gen5) {
+        th << rep.thinking_raw << "\n";
+    } else {
+        th << "<thinking>\n"
+           << "  TIME/LOOP : " << rep.t_bin << "  " << rep.r_tok << "\n"
+           << "  TAG       : " << rep.tag << "\n"
+           << "  THREAT    : " << rep.threat << "\n"
+           << "  CAND      : c1=" << rep.c1 << "  c2=" << rep.c2 << "\n"
+           << "  EVAL      : " << rep.eval_tok << "\n"
+           << "  PV        :";
+        for (const auto& m : rep.pv) th << " " << m;
+        th << "\n</thinking>\n";
+    }
+    if (rep.ok) {
+        th << "BESTMOVE  : " << rep.bestmove;
+    } else {
+        th << "SEARCHING :";
+        if (!rep.pv.empty()) th << " pv=" << rep.pv[0];
+    }
+    th << "   (depth=" << rep.depth << ", nodes=" << rep.nodes;
+    if (rep.has_score) th << ", cp=" << rep.score_cp;
+    th << ", " << rep.time_ms << " ms)";
+}
+
 static void refresh_play_ui(PlayState* st) {
     if (!st->window) return;
     gtk_label_set_text(GTK_LABEL(st->lbl_status), st->status_text.c_str());
 
     std::ostringstream th;
     if (st->last_reply.ok) {
-        th << "<thinking>\n"
-           << "  TIME/LOOP : " << st->last_reply.t_bin << "  " << st->last_reply.r_tok << "\n"
-           << "  TAG       : " << st->last_reply.tag << "\n"
-           << "  THREAT    : " << st->last_reply.threat << "\n"
-           << "  CAND      : c1=" << st->last_reply.c1 << "  c2=" << st->last_reply.c2 << "\n"
-           << "  EVAL      : " << st->last_reply.eval_tok << "\n"
-           << "  PV        :";
-        for (const auto& m : st->last_reply.pv) th << " " << m;
-        th << "\n</thinking>\n"
-           << "BESTMOVE  : " << st->last_reply.bestmove
-           << "   (depth=" << st->last_reply.depth
-           << ", nodes=" << st->last_reply.nodes
-           << ", " << st->last_reply.time_ms << " ms)";
+        format_reply_panel(st->last_reply, th);
     } else if (st->thinking) {
-        th << "Engine thinking...";
+        if (!st->last_reply.thinking_raw.empty() || st->last_reply.nodes > 0) format_reply_panel(st->last_reply, th);
+        else th << "Engine thinking...";
     } else {
         th << "(No engine move yet)";
     }
@@ -333,6 +383,19 @@ static void update_status_after_move(PlayState* st) {
     }
 }
 
+static gboolean on_engine_live_idle(gpointer data) {
+    auto* pl = static_cast<IdlePayload*>(data);
+    PlayState* st = pl->st;
+    EngineReply rep = std::move(pl->rep);
+    delete pl;
+    if (st->closing || !st->thinking || rep.gen != st->gen.load()) return G_SOURCE_REMOVE;
+    st->last_reply = std::move(rep);
+    std::ostringstream th;
+    format_reply_panel(st->last_reply, th);
+    gtk_label_set_text(GTK_LABEL(st->lbl_think), th.str().c_str());
+    return G_SOURCE_REMOVE;
+}
+
 static gboolean on_engine_reply_idle(gpointer data) {
     auto* pl = static_cast<IdlePayload*>(data);
     PlayState* st = pl->st;
@@ -358,6 +421,9 @@ static gboolean on_engine_reply_idle(gpointer data) {
     }
     update_status_after_move(st);
     refresh_play_ui(st);
+    if (!st->game_over && st->use_search && st->board.white_to_move == st->human_is_white) {
+        st->pipe.start_ponder(st->move_hist);
+    }
     return G_SOURCE_REMOVE;
 }
 
@@ -366,6 +432,7 @@ static void start_engine_turn(PlayState* st) {
     if (st->board.white_to_move == st->human_is_white) return;
     st->thinking = true;
     st->selected_sq = -1;
+    st->last_reply = EngineReply{};
     st->status_text = "BitLoop thinking...";
     refresh_play_ui(st);
 
@@ -374,7 +441,12 @@ static void start_engine_turn(PlayState* st) {
     std::lock_guard<std::mutex> lk(st->worker_mu);
     if (st->worker.joinable()) st->worker.join();
     st->worker = std::thread([st, moves, g]() {
-        EngineReply rep = st->pipe.query_go(moves, g);
+        EngineReply rep = st->pipe.query_go(moves, g, [st](const EngineReply& cur) {
+            if (!st->closing) {
+                auto* lp = new IdlePayload{st, cur};
+                g_idle_add(on_engine_live_idle, lp);
+            }
+        });
         if (!st->closing) {
             auto* pl = new IdlePayload{st, std::move(rep)};
             g_idle_add(on_engine_reply_idle, pl);
@@ -384,6 +456,7 @@ static void start_engine_turn(PlayState* st) {
 
 static void start_new_game(PlayState* st) {
     st->gen.fetch_add(1);
+    st->pipe.send_stop();
     st->thinking = false;
     st->game_over = false;
     st->board = ChessBoard::startpos();
@@ -622,6 +695,7 @@ static void on_undo(GtkWidget*, gpointer user_data) {
     auto* st = static_cast<PlayState*>(user_data);
     if (st->board_hist.empty()) return;
     st->gen.fetch_add(1);
+    st->pipe.send_stop();
     st->thinking = false;
     st->game_over = false;
     int pops = (st->board.white_to_move == st->human_is_white && st->board_hist.size() >= 2) ? 2 : 1;

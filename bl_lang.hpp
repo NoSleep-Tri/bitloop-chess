@@ -109,6 +109,10 @@ constexpr uint16_t EP_BASE    = 39; // 39..46 = EP_A..EP_H
 constexpr uint16_t NO_EP      = 47;
 constexpr uint16_t THREAT_BASE = 48; // 48..111 = @a1..@h8
 constexpr uint16_t THREAT_NONE = 112;
+// Gen-5 working memory registers & repetition tokens (113..123, keeping 124..127 spare)
+constexpr uint16_t MEM_BASE    = 113; // 113..120: <MEM_0> .. <MEM_7>
+constexpr uint16_t MEM_COUNT   = 8;
+constexpr uint16_t REP_BASE    = 121; // 121..123: <P0>, <P1>, <P2>
 
 // 128..207 Elo, Clock, Think time, Loops, Eval, Tag
 constexpr uint16_t ELO_BASE  = 128; // 128..134: E600, E900, E1200, E1500, E1800, E2100, E2500+
@@ -153,6 +157,52 @@ constexpr uint16_t TRD_EQ        = 185;
 constexpr uint16_t TRD_BAD       = 186;
 constexpr uint16_t TRD_EVADE     = 187;
 constexpr uint16_t TRD_DEFEND    = 188;
+
+// Gen-5 1-token symbolic continuous reasoning tags (189..197, keeping 198..207 spare)
+constexpr uint16_t SYM_D  = 189; // <D> draft move
+constexpr uint16_t SYM_R  = 190; // <R> refute move
+constexpr uint16_t SYM_C0 = 191; // <C0> OK
+constexpr uint16_t SYM_C1 = 192; // <C1> SEE <= -2
+constexpr uint16_t SYM_C2 = 193; // <C2> tactical trap
+constexpr uint16_t SYM_C3 = 194; // <C3> repetition while ahead
+constexpr uint16_t SYM_L  = 195; // <L> loop again
+constexpr uint16_t SYM_H  = 196; // <H> halt
+constexpr uint16_t SYM_M  = 197; // <M> final move
+
+// Gen-5 fixed sequence layout (112 tokens, BLD4 / BL19):
+// IN  [0..94]: <MEM_0..7> [0..7], 64 squares [8..71], turn [72], castle [73..76], ep [77],
+//              elo [78], clk [79], rep [80], last12 [81..92], <LAST4> [93], <thinking> [94]
+// Refute [95..109]: <D> bad <R> r_w <C1..3> <L> <D> m* <R> r_b <C0> <H> <M> m* <EOS>
+// Direct [95..103]: <D> m*  <R> r_b <C0>    <H> <M> m* <EOS>
+constexpr int32_t SEQ_LEN_V5      = 112;
+constexpr int32_t IN_LEN_V5       = 95;
+constexpr int32_t OUT_START_V5    = 95;
+constexpr int32_t OUT_LEN_V5      = 17;
+constexpr int32_t OUT_END_V5      = 110;
+constexpr int32_t BIDIR_PREFIX_V5 = 95;
+constexpr int32_t PHASE_SPLIT_V5  = 95;
+constexpr int32_t R_PREFILL_V5    = 2;
+constexpr int32_t BOARD_OFF_V5    = 8;
+constexpr int32_t TURN_IDX_V5     = 72;
+constexpr int32_t CASTLE_IDX_V5   = 73;
+constexpr int32_t EP_IDX_V5       = 77;
+constexpr int32_t ELO_IDX_V5      = 78;
+constexpr int32_t CLK_IDX_V5      = 79;
+constexpr int32_t REP_IDX_V5      = 80;
+constexpr int32_t LAST12_OFF_V5   = 81;
+constexpr int32_t LAST12_LEN_V5   = 12;
+constexpr int32_t D1_POS_V5       = 95;
+constexpr int32_t D1_TGT_V5       = 96;
+constexpr int32_t R1_POS_V5       = 97;
+constexpr int32_t R1_TGT_V5       = 98;
+constexpr int32_t C1_TGT_V5       = 99;
+constexpr int32_t H1_TGT_V5       = 100;
+constexpr int32_t D2_TGT_V5       = 102;
+constexpr int32_t R2_TGT_V5       = 104;
+constexpr int32_t C2_TGT_V5       = 105;
+constexpr int32_t H2_TGT_V5       = 106;
+constexpr int32_t MOVE_DIRECT_V5  = 102;
+constexpr int32_t MOVE_REFUTE_V5  = 108;
 
 // Gen-3 fixed sequence layout (100 tokens, BLD3 / BL18):
 // IN  [0..77]: unchanged (BIDIR_PREFIX=78, PHASE_SPLIT=79, R_PREFILL=2)
@@ -330,6 +380,8 @@ inline std::string token_name(uint16_t id) {
         return std::string("@") + char('a' + (sq & 7)) + char('1' + (sq >> 3));
     }
     if (id == THREAT_NONE) return "THREAT_NONE";
+    if (id >= MEM_BASE && id < MEM_BASE + MEM_COUNT) return "<MEM_" + std::to_string(id - MEM_BASE) + ">";
+    if (id >= REP_BASE && id < REP_BASE + 3) return "<P" + std::to_string(id - REP_BASE) + ">";
     static const char* kElo[7] = {"<E600>","<E900>","<E1200>","<E1500>","<E1800>","<E2100>","<E2500+>"};
     if (id >= ELO_BASE && id < ELO_BASE + 7) return kElo[id - ELO_BASE];
     static const char* kClk[4] = {"<CLK_OK>","<CLK_MID>","<CLK_LOW>","<CLK_PANIC>"};
@@ -352,6 +404,8 @@ inline std::string token_name(uint16_t id) {
     if (id >= TAC_BASE && id < TAC_BASE + 6) return kTac[id - TAC_BASE];
     static const char* kTrd[7] = {"TRD_QUIET","TRD_TAKE_FREE","TRD_GOOD","TRD_EQ","TRD_BAD","TRD_EVADE","TRD_DEFEND"};
     if (id >= TRD_BASE && id < TRD_BASE + 7) return kTrd[id - TRD_BASE];
+    static const char* kSym[9] = {"<D>","<R>","<C0>","<C1>","<C2>","<C3>","<L>","<H>","<M>"};
+    if (id >= SYM_D && id <= SYM_M) return kSym[id - SYM_D];
     if (id >= MOVE_BASE && id < MOVE_BASE + MOVE_COUNT) return move_vocab().decode(id);
     return "<RSV>";
 }
@@ -869,6 +923,211 @@ struct ChessBoard {
         return best;
     }
 
+    int find_lva_on_sq(int s, bool by_white, int& out_sq) const {
+        out_sq = -1;
+        int r = s >> 3, c = s & 7;
+        int pr = by_white ? (r - 1) : (r + 1);
+        uint8_t pawn = by_white ? P_WP : P_BP;
+        if (pr >= 0 && pr < 8) {
+            if (c > 0 && sq[pr * 8 + c - 1] == pawn) { out_sq = pr * 8 + c - 1; return 1; }
+            if (c < 7 && sq[pr * 8 + c + 1] == pawn) { out_sq = pr * 8 + c + 1; return 1; }
+        }
+        static constexpr int ndr[8] = {2, 2, 1, 1, -1, -1, -2, -2};
+        static constexpr int ndc[8] = {1, -1, 2, -2, 2, -2, 1, -1};
+        uint8_t knight = by_white ? P_WN : P_BN;
+        for (int d = 0; d < 8; ++d) {
+            int nr = r + ndr[d], nc = c + ndc[d];
+            if (nr >= 0 && nr < 8 && nc >= 0 && nc < 8 && sq[nr * 8 + nc] == knight) {
+                out_sq = nr * 8 + nc;
+                return 3;
+            }
+        }
+        static constexpr int odr[4] = {1, -1, 0, 0};
+        static constexpr int odc[4] = {0, 0, 1, -1};
+        static constexpr int ddr[4] = {1, 1, -1, -1};
+        static constexpr int ddc[4] = {1, -1, 1, -1};
+        uint8_t bishop = by_white ? P_WB : P_BB, rook = by_white ? P_WR : P_BR, queen = by_white ? P_WQ : P_BQ;
+        int b_sq = -1, r_sq = -1, q_sq = -1;
+        for (int d = 0; d < 4; ++d) {
+            for (int step = 1; step < 8; ++step) {
+                int nr = r + ddr[d] * step, nc = c + ddc[d] * step;
+                if (nr < 0 || nr > 7 || nc < 0 || nc > 7) break;
+                uint8_t p = sq[nr * 8 + nc];
+                if (p) {
+                    if (p == bishop && b_sq < 0) b_sq = nr * 8 + nc;
+                    else if (p == queen && q_sq < 0) q_sq = nr * 8 + nc;
+                    break;
+                }
+            }
+            for (int step = 1; step < 8; ++step) {
+                int nr = r + odr[d] * step, nc = c + odc[d] * step;
+                if (nr < 0 || nr > 7 || nc < 0 || nc > 7) break;
+                uint8_t p = sq[nr * 8 + nc];
+                if (p) {
+                    if (p == rook && r_sq < 0) r_sq = nr * 8 + nc;
+                    else if (p == queen && q_sq < 0) q_sq = nr * 8 + nc;
+                    break;
+                }
+            }
+        }
+        if (b_sq >= 0) { out_sq = b_sq; return 3; }
+        if (r_sq >= 0) { out_sq = r_sq; return 5; }
+        if (q_sq >= 0) { out_sq = q_sq; return 9; }
+        uint8_t king = by_white ? P_WK : P_BK;
+        if (!is_attacked(s, !by_white)) {
+            for (int dr = -1; dr <= 1; ++dr) {
+                for (int dc = -1; dc <= 1; ++dc) {
+                    if (dr == 0 && dc == 0) continue;
+                    int nr = r + dr, nc = c + dc;
+                    if (nr >= 0 && nr < 8 && nc >= 0 && nc < 8 && sq[nr * 8 + nc] == king) {
+                        out_sq = nr * 8 + nc;
+                        return 100;
+                    }
+                }
+            }
+        }
+        return 999;
+    }
+
+    static int see_capture_rec(ChessBoard& b, int s, bool by_white, int depth) {
+        if (depth >= 16) return 0;
+        int att_sq = -1;
+        int att_val = b.find_lva_on_sq(s, by_white, att_sq);
+        if (att_sq < 0 || att_val > 100) return 0;
+        uint8_t victim = b.sq[s];
+        uint8_t attacker = b.sq[att_sq];
+        if (ptype(victim) == 6) return 100;
+        bool is_promo = (ptype(attacker) == 1 && ((s >> 3) == 0 || (s >> 3) == 7));
+        int gain = piece_val_pawns(victim) + (is_promo ? 8 : 0);
+        b.sq[att_sq] = P_EMPTY;
+        b.sq[s] = is_promo ? uint8_t(5 + (by_white ? 0 : 6)) : attacker;
+        int rec = see_capture_rec(b, s, !by_white, depth + 1);
+        b.sq[att_sq] = attacker;
+        b.sq[s] = victim;
+        return (depth == 0) ? (gain - rec) : std::max(0, gain - rec);
+    }
+
+    int see_square(int s, bool by_white) const {
+        if (!sq[s] || is_color(sq[s], by_white) || ptype(sq[s]) == 6) return 0;
+        ChessBoard tmp = *this;
+        return see_capture_rec(tmp, s, by_white, 0);
+    }
+
+    uint64_t pinned_to_king_mask(bool white) const {
+        uint64_t mask = 0;
+        int ks = find_king(white);
+        if (ks < 0) return 0;
+        static constexpr int dr8[8] = {1, -1, 0, 0, 1, 1, -1, -1};
+        static constexpr int dc8[8] = {0, 0, 1, -1, 1, -1, 1, -1};
+        int kr = ks >> 3, kc = ks & 7;
+        for (int d = 0; d < 8; ++d) {
+            int first_sq = -1;
+            for (int st = 1; st < 8; ++st) {
+                int nr = kr + dr8[d] * st, nc = kc + dc8[d] * st;
+                if (nr < 0 || nr > 7 || nc < 0 || nc > 7) break;
+                int ts = nr * 8 + nc;
+                uint8_t tp = sq[ts];
+                if (!tp) continue;
+                if (first_sq < 0) {
+                    if (!is_color(tp, white)) break;
+                    first_sq = ts;
+                } else {
+                    if (is_color(tp, !white)) {
+                        uint8_t ept = ptype(tp);
+                        bool match = (d < 4) ? (ept == 4 || ept == 5) : (ept == 3 || ept == 5);
+                        if (match) mask |= (1ULL << first_sq);
+                    }
+                    break;
+                }
+            }
+        }
+        return mask;
+    }
+
+    int attack_count(int s, bool by_white, int cap = 4) const {
+        int cnt = 0;
+        int r = s >> 3, c = s & 7;
+        int pr = by_white ? (r - 1) : (r + 1);
+        uint8_t pawn = by_white ? P_WP : P_BP;
+        if (pr >= 0 && pr < 8) {
+            if (c > 0 && sq[pr * 8 + c - 1] == pawn && ++cnt >= cap) return cap;
+            if (c < 7 && sq[pr * 8 + c + 1] == pawn && ++cnt >= cap) return cap;
+        }
+        static constexpr int ndr[8] = {2, 2, 1, 1, -1, -1, -2, -2};
+        static constexpr int ndc[8] = {1, -1, 2, -2, 2, -2, 1, -1};
+        uint8_t knight = by_white ? P_WN : P_BN;
+        for (int d = 0; d < 8; ++d) {
+            int nr = r + ndr[d], nc = c + ndc[d];
+            if (nr >= 0 && nr < 8 && nc >= 0 && nc < 8 && sq[nr * 8 + nc] == knight && ++cnt >= cap) return cap;
+        }
+        uint8_t king = by_white ? P_WK : P_BK;
+        for (int dr = -1; dr <= 1; ++dr) {
+            for (int dc = -1; dc <= 1; ++dc) {
+                if (dr == 0 && dc == 0) continue;
+                int nr = r + dr, nc = c + dc;
+                if (nr >= 0 && nr < 8 && nc >= 0 && nc < 8 && sq[nr * 8 + nc] == king && ++cnt >= cap) return cap;
+            }
+        }
+        static constexpr int odr[4] = {1, -1, 0, 0};
+        static constexpr int odc[4] = {0, 0, 1, -1};
+        static constexpr int ddr[4] = {1, 1, -1, -1};
+        static constexpr int ddc[4] = {1, -1, 1, -1};
+        uint8_t rook = by_white ? P_WR : P_BR, queen = by_white ? P_WQ : P_BQ, bishop = by_white ? P_WB : P_BB;
+        for (int d = 0; d < 4; ++d) {
+            for (int step = 1; step < 8; ++step) {
+                int nr = r + odr[d] * step, nc = c + odc[d] * step;
+                if (nr < 0 || nr > 7 || nc < 0 || nc > 7) break;
+                uint8_t p = sq[nr * 8 + nc];
+                if (p) { if ((p == rook || p == queen) && ++cnt >= cap) return cap; break; }
+            }
+            for (int step = 1; step < 8; ++step) {
+                int nr = r + ddr[d] * step, nc = c + ddc[d] * step;
+                if (nr < 0 || nr > 7 || nc < 0 || nc > 7) break;
+                uint8_t p = sq[nr * 8 + nc];
+                if (p) { if ((p == bishop || p == queen) && ++cnt >= cap) return cap; break; }
+            }
+        }
+        return cnt;
+    }
+
+    void compute_sq_feat_and_safety(uint8_t feat64[64], uint8_t safety64[64]) const {
+        const bool me = white_to_move;
+        const uint64_t pins = pinned_to_king_mask(me);
+        for (int s = 0; s < 64; ++s) {
+            int atk_c = attack_count(s, !me, 4);
+            int def_c = attack_count(s, me, 4);
+            bool pin = ((pins >> s) & 1ULL) != 0;
+            uint8_t p = sq[s];
+            bool occ = (p != P_EMPTY);
+            bool undef_atk = (occ && ptype(p) != 6 && is_color(p, me) && atk_c > 0 && def_c == 0);
+            if (feat64) {
+                feat64[s] = static_cast<uint8_t>((atk_c & 7) | ((def_c & 7) << 3) | (pin ? 64 : 0) | (undef_atk ? 128 : 0));
+            }
+            if (safety64) {
+                uint8_t flags = 0;
+                if (atk_c > 0) flags |= 1u;
+                if (def_c > 0) flags |= 2u;
+                if (undef_atk) flags |= 4u;
+                if (pin)       flags |= 8u;
+                uint8_t see_bucket = 1u; // 0: losing (my piece), 1: even/empty, 2: winning (enemy piece)
+                if (occ && ptype(p) != 6) {
+                    if (is_color(p, me)) {
+                        if (atk_c > 0 && see_square(s, !me) > 0) see_bucket = 0u;
+                    } else {
+                        if (def_c > 0 && see_square(s, me) > 0) see_bucket = 2u;
+                    }
+                }
+                flags |= static_cast<uint8_t>(see_bucket << 4);
+                if (occ) flags |= 64u;
+                safety64[s] = flags;
+            }
+        }
+    }
+
+    void compute_sq_safety(uint8_t out64[64]) const {
+        compute_sq_feat_and_safety(nullptr, out64);
+    }
+
     int positional_eval_cp() const {
         // Michniewski PST tables (index 0 = a8, index 63 = h1)
         static constexpr int8_t kPstP[64] = {
@@ -1288,6 +1547,78 @@ struct ChessBoard {
         }
         halfmove = 0;
         fullmove = 1;
+    }
+
+    void encode_input_v5(uint16_t elo_tok, uint16_t clk_tok, int rep_cnt,
+                         const std::array<uint16_t, tok::LAST12_LEN_V5>& last12,
+                         uint16_t* out95, uint8_t* feat64_out = nullptr) const {
+        for (int i = 0; i < tok::MEM_COUNT; ++i) out95[i] = static_cast<uint16_t>(tok::MEM_BASE + i);
+        for (int i = 0; i < 64; ++i) out95[tok::BOARD_OFF_V5 + i] = static_cast<uint16_t>(tok::PIECE_BASE + sq[i]);
+        out95[tok::TURN_IDX_V5]      = white_to_move ? tok::W_TURN : tok::B_TURN;
+        out95[tok::CASTLE_IDX_V5 + 0] = (castling & 1) ? tok::CK_1 : tok::CK_0;
+        out95[tok::CASTLE_IDX_V5 + 1] = (castling & 2) ? tok::CQ_1 : tok::CQ_0;
+        out95[tok::CASTLE_IDX_V5 + 2] = (castling & 4) ? tok::ck_1 : tok::ck_0;
+        out95[tok::CASTLE_IDX_V5 + 3] = (castling & 8) ? tok::cq_1 : tok::cq_0;
+        out95[tok::EP_IDX_V5]        = (ep_sq >= 0) ? static_cast<uint16_t>(tok::EP_BASE + (ep_sq & 7)) : tok::NO_EP;
+        out95[tok::ELO_IDX_V5]       = elo_tok;
+        out95[tok::CLK_IDX_V5]       = clk_tok;
+        int rc = std::max(0, std::min(2, rep_cnt));
+        out95[tok::REP_IDX_V5]       = static_cast<uint16_t>(tok::REP_BASE + rc);
+        for (int i = 0; i < tok::LAST12_LEN_V5; ++i) out95[tok::LAST12_OFF_V5 + i] = last12[i];
+        out95[93] = tok::LAST4;
+        out95[94] = tok::THINK_OPEN;
+        if (feat64_out) compute_sq_feat_and_safety(feat64_out, nullptr);
+    }
+
+    void from_input_tokens_v5(const uint16_t* in95) {
+        std::memset(sq, 0, sizeof(sq));
+        for (int i = 0; i < 64; ++i) {
+            int p = int(in95[tok::BOARD_OFF_V5 + i]) - int(tok::PIECE_BASE);
+            sq[i] = (p >= 0 && p <= 12) ? uint8_t(p) : 0;
+        }
+        white_to_move = (in95[tok::TURN_IDX_V5] == tok::W_TURN);
+        castling = 0;
+        if (in95[tok::CASTLE_IDX_V5 + 0] == tok::CK_1) castling |= 1;
+        if (in95[tok::CASTLE_IDX_V5 + 1] == tok::CQ_1) castling |= 2;
+        if (in95[tok::CASTLE_IDX_V5 + 2] == tok::ck_1) castling |= 4;
+        if (in95[tok::CASTLE_IDX_V5 + 3] == tok::cq_1) castling |= 8;
+        if (in95[tok::EP_IDX_V5] >= tok::EP_BASE && in95[tok::EP_IDX_V5] < tok::NO_EP) {
+            int file = int(in95[tok::EP_IDX_V5]) - int(tok::EP_BASE);
+            ep_sq = int8_t((white_to_move ? 5 : 2) * 8 + file);
+        } else {
+            ep_sq = -1;
+        }
+        halfmove = 0;
+        fullmove = 1;
+    }
+
+    uint64_t zobrist_hash() const {
+        struct ZobTbl {
+            uint64_t pc[13][64]{};
+            uint64_t turn = 0;
+            uint64_t cas[16]{};
+            uint64_t ep[8]{};
+            ZobTbl() {
+                uint64_t s = 0x9E3779B97F4A7C15ULL;
+                auto next = [&]() {
+                    s += 0x9E3779B97F4A7C15ULL;
+                    uint64_t z = s;
+                    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+                    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+                    return z ^ (z >> 31);
+                };
+                for (int p = 0; p < 13; ++p) for (int q = 0; q < 64; ++q) pc[p][q] = next();
+                turn = next();
+                for (int c = 0; c < 16; ++c) cas[c] = next();
+                for (int f = 0; f < 8; ++f) ep[f] = next();
+            }
+        };
+        static const ZobTbl z;
+        uint64_t h = z.cas[castling & 15];
+        for (int s = 0; s < 64; ++s) if (sq[s]) h ^= z.pc[sq[s]][s];
+        if (!white_to_move) h ^= z.turn;
+        if (ep_sq >= 0) h ^= z.ep[ep_sq & 7];
+        return h;
     }
 };
 
@@ -1950,6 +2281,155 @@ inline bool load_bld_v3(const std::string& path, std::vector<BldSampleV3>& sampl
                 static_cast<std::streamsize>(count * sizeof(BldSampleV3)));
     }
     return static_cast<bool>(is);
+}
+
+// ============================================================================
+// 5c. Gen-5 Binary Dataset (.bld) Format: magic "BLD4" + uint64 count + BldSampleV4[count]
+// ============================================================================
+static constexpr uint8_t SQF_ATK_OPP   = 1u << 0;
+static constexpr uint8_t SQF_DEF_ME    = 1u << 1;
+static constexpr uint8_t SQF_UNDEF_ATK = 1u << 2; // friendly non-king attacked with def_cnt == 0
+static constexpr uint8_t SQF_PIN       = 1u << 3;
+static constexpr uint8_t SQF_SEE_SHIFT = 4;
+static constexpr uint8_t SQF_SEE_MASK  = 0x03u; // 0: losing, 1: even/empty, 2: winning
+static constexpr uint8_t SQF_OCCUPIED  = 1u << 6;
+static constexpr int32_t MAX_PAIRS_V4  = 4;
+
+// sq_feat[sq]: bits 0..2=atk_cnt(0..4), bits 3..5=def_cnt(0..4), bit 6=pin(0/1), bit 7=undef_atk(0/1)
+struct BldSampleV4 {
+    uint16_t tokens[tok::SEQ_LEN_V5] = {};
+    uint8_t  sq_feat[64] = {};
+    uint8_t  sq_safety[64] = {};
+    uint8_t  n_pairs = 0;
+    uint8_t  is_refute = 0; // 1 = <D>bad <R>rw <C1..3> <L> <D>m* <R>rb <C0> <H> <M>m* <EOS>
+    uint16_t pair_good[MAX_PAIRS_V4] = {};
+    uint16_t pair_bad[MAX_PAIRS_V4] = {};
+};
+static_assert(sizeof(BldSampleV4) == 370, "BldSampleV4 must stay compact 370 bytes");
+
+inline bool save_bld_v4(const std::string& path, const std::vector<BldSampleV4>& samples) {
+    std::ofstream os(path, std::ios::binary);
+    if (!os) return false;
+    const char magic[4] = {'B', 'L', 'D', '4'};
+    uint64_t count = samples.size();
+    os.write(magic, 4);
+    os.write(reinterpret_cast<const char*>(&count), sizeof(uint64_t));
+    if (count > 0) {
+        os.write(reinterpret_cast<const char*>(samples.data()),
+                 static_cast<std::streamsize>(count * sizeof(BldSampleV4)));
+    }
+    return static_cast<bool>(os);
+}
+
+inline bool load_bld_v4(const std::string& path, std::vector<BldSampleV4>& samples) {
+    std::ifstream is(path, std::ios::binary | std::ios::ate);
+    if (!is) return false;
+    auto file_size = is.tellg();
+    is.seekg(0, std::ios::beg);
+    char magic[4] = {};
+    uint64_t count = 0;
+    if (!is.read(magic, 4) || std::memcmp(magic, "BLD4", 4) != 0) return false;
+    if (!is.read(reinterpret_cast<char*>(&count), sizeof(uint64_t))) return false;
+    if (static_cast<uint64_t>(file_size) != 12ULL + count * sizeof(BldSampleV4)) return false;
+    samples.resize(static_cast<size_t>(count));
+    if (count > 0) {
+        is.read(reinterpret_cast<char*>(samples.data()),
+                static_cast<std::streamsize>(count * sizeof(BldSampleV4)));
+    }
+    return static_cast<bool>(is);
+}
+
+// ============================================================================
+// 5d. Symmetry Augmentation (Color Swap & Horizontal Flip) for BldSampleV4
+// ============================================================================
+inline uint16_t flip_piece_tok_color(uint16_t t) {
+    if (t >= tok::PIECE_BASE + 1 && t <= tok::PIECE_BASE + 6) return static_cast<uint16_t>(t + 6);
+    if (t >= tok::PIECE_BASE + 7 && t <= tok::PIECE_BASE + 12) return static_cast<uint16_t>(t - 6);
+    return t;
+}
+
+inline const uint16_t* move_flip_lut(bool h_flip) {
+    static uint16_t lut_v[tok::VOCAB_SIZE];
+    static uint16_t lut_h[tok::VOCAB_SIZE];
+    static bool ready = false;
+    if (!ready) {
+        for (int i = 0; i < tok::VOCAB_SIZE; ++i) {
+            lut_v[i] = static_cast<uint16_t>(i);
+            lut_h[i] = static_cast<uint16_t>(i);
+        }
+        const auto& mv = tok::move_vocab();
+        for (uint16_t id = tok::MOVE_BASE; id < tok::MOVE_BASE + tok::MOVE_COUNT; ++id) {
+            std::string u = mv.decode(id);
+            if (u.size() < 4) continue;
+            std::string uv = u, uh = u;
+            uv[1] = char('8' - (u[1] - '1'));
+            uv[3] = char('8' - (u[3] - '1'));
+            uh[0] = char('h' - (u[0] - 'a'));
+            uh[2] = char('h' - (u[2] - 'a'));
+            uint16_t iv = mv.encode(uv);
+            uint16_t ih = mv.encode(uh);
+            if (iv != tok::UNK) lut_v[id] = iv;
+            if (ih != tok::UNK) lut_h[id] = ih;
+        }
+        ready = true;
+    }
+    return h_flip ? lut_h : lut_v;
+}
+
+inline bool can_hflip_tokens_v5(const uint16_t* t) {
+    return t[tok::CASTLE_IDX_V5 + 0] == tok::CK_0 && t[tok::CASTLE_IDX_V5 + 1] == tok::CQ_0 &&
+           t[tok::CASTLE_IDX_V5 + 2] == tok::ck_0 && t[tok::CASTLE_IDX_V5 + 3] == tok::cq_0;
+}
+
+inline bool augment_bld_v4(const BldSampleV4& src, bool color_swap, bool h_flip, BldSampleV4& dst) {
+    if (h_flip && !can_hflip_tokens_v5(src.tokens)) h_flip = false;
+    if (!color_swap && !h_flip) {
+        dst = src;
+        return false;
+    }
+    const uint16_t* lv = color_swap ? move_flip_lut(false) : nullptr;
+    const uint16_t* lh = h_flip ? move_flip_lut(true) : nullptr;
+    auto map_move = [&](uint16_t id) -> uint16_t {
+        if (lv) id = lv[id];
+        if (lh) id = lh[id];
+        return id;
+    };
+    auto map_sq = [&](int s) -> int {
+        if (color_swap) s ^= 56;
+        if (h_flip) s ^= 7;
+        return s;
+    };
+
+    dst = src;
+    for (int s = 0; s < 64; ++s) {
+        int ns = map_sq(s);
+        dst.tokens[tok::BOARD_OFF_V5 + ns] = color_swap ? flip_piece_tok_color(src.tokens[tok::BOARD_OFF_V5 + s])
+                                                        : src.tokens[tok::BOARD_OFF_V5 + s];
+        dst.sq_feat[ns] = src.sq_feat[s];
+        dst.sq_safety[ns] = src.sq_safety[s];
+    }
+    if (color_swap) {
+        dst.tokens[tok::TURN_IDX_V5] = (src.tokens[tok::TURN_IDX_V5] == tok::W_TURN) ? tok::B_TURN : tok::W_TURN;
+        dst.tokens[tok::CASTLE_IDX_V5 + 0] = (src.tokens[tok::CASTLE_IDX_V5 + 2] == tok::ck_1) ? tok::CK_1 : tok::CK_0;
+        dst.tokens[tok::CASTLE_IDX_V5 + 1] = (src.tokens[tok::CASTLE_IDX_V5 + 3] == tok::cq_1) ? tok::CQ_1 : tok::CQ_0;
+        dst.tokens[tok::CASTLE_IDX_V5 + 2] = (src.tokens[tok::CASTLE_IDX_V5 + 0] == tok::CK_1) ? tok::ck_1 : tok::ck_0;
+        dst.tokens[tok::CASTLE_IDX_V5 + 3] = (src.tokens[tok::CASTLE_IDX_V5 + 1] == tok::CQ_1) ? tok::cq_1 : tok::cq_0;
+    }
+    if (h_flip && src.tokens[tok::EP_IDX_V5] >= tok::EP_BASE && src.tokens[tok::EP_IDX_V5] < tok::NO_EP) {
+        int f = int(src.tokens[tok::EP_IDX_V5]) - int(tok::EP_BASE);
+        dst.tokens[tok::EP_IDX_V5] = static_cast<uint16_t>(tok::EP_BASE + (7 - f));
+    }
+    for (int i = 0; i < tok::LAST12_LEN_V5; ++i) {
+        dst.tokens[tok::LAST12_OFF_V5 + i] = map_move(src.tokens[tok::LAST12_OFF_V5 + i]);
+    }
+    for (int i = tok::OUT_START_V5; i < tok::OUT_END_V5; ++i) {
+        dst.tokens[i] = map_move(src.tokens[i]);
+    }
+    for (int k = 0; k < dst.n_pairs && k < MAX_PAIRS_V4; ++k) {
+        dst.pair_good[k] = map_move(src.pair_good[k]);
+        dst.pair_bad[k] = map_move(src.pair_bad[k]);
+    }
+    return h_flip;
 }
 
 inline void write_f32_vec(std::ostream& os, const std::vector<float>& v) {

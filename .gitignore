@@ -6,6 +6,7 @@
 !best_chess_gen2_s5400.bl15
 *.bl18
 !best_chess_gen3_1bit.bl18
+*.bl19
 *.pgn
 *.tar.gz
 *.zip

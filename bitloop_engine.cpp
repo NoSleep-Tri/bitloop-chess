@@ -7,15 +7,19 @@
 //   ./bitloop_engine --predict-opp <model.bl15> --elo <600..2500> --moves "e2e4 e7e5 ..."
 
 #include "bl_lang.hpp"
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <iomanip>
 #include <iostream>
+#include <mutex>
 #include <random>
 #include <sstream>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 namespace bitloop {
@@ -171,8 +175,12 @@ struct BitLoopModel {
 
     bool is_gen2 = false;
     bool is_gen3 = false;
-    std::vector<float> rank_emb; // [8 * d_model] for Gen-2/Gen-3 (BL16/BL18)
-    std::vector<float> file_emb; // [8 * d_model] for Gen-2/Gen-3 (BL16/BL18)
+    bool is_gen5 = false;
+    std::vector<float> rank_emb; // [8 * d_model] for Gen-2/Gen-3/Gen-5 (BL16/BL18/BL19)
+    std::vector<float> file_emb; // [8 * d_model] for Gen-2/Gen-3/Gen-5
+    std::vector<float> atk_emb, def_emb, pin_emb, undef_emb; // Gen-5 (BL19)
+    std::vector<float> halt_w; // Gen-5 p_halt [d_model]
+    float halt_b = 0.0f;
     AlignedVec<int8_t> embed_q8;
     std::vector<float> embed_scales;
     std::vector<HybridBlock> prelude, core, coda;
@@ -238,9 +246,10 @@ struct BitLoopModel {
         if (!is) return false;
         char magic[4] = {};
         if (!is.read(magic, 4)) return false;
-        if (std::memcmp(magic, "BL15", 4) == 0) { is_gen2 = false; is_gen3 = false; }
-        else if (std::memcmp(magic, "BL16", 4) == 0) { is_gen2 = true; is_gen3 = false; }
-        else if (std::memcmp(magic, "BL18", 4) == 0) { is_gen2 = true; is_gen3 = true; }
+        if (std::memcmp(magic, "BL15", 4) == 0) { is_gen2 = false; is_gen3 = false; is_gen5 = false; }
+        else if (std::memcmp(magic, "BL16", 4) == 0) { is_gen2 = true; is_gen3 = false; is_gen5 = false; }
+        else if (std::memcmp(magic, "BL18", 4) == 0) { is_gen2 = true; is_gen3 = true; is_gen5 = false; }
+        else if (std::memcmp(magic, "BL19", 4) == 0) { is_gen2 = true; is_gen3 = true; is_gen5 = true; }
         else return false;
         if (!is.read(reinterpret_cast<char*>(&cfg), sizeof(ModelConfig))) return false;
         if (cfg.vocab_size <= 0 || cfg.d_model <= 0 || cfg.d_ff <= 0 || cfg.n_heads <= 0 ||
@@ -250,7 +259,7 @@ struct BitLoopModel {
 
         pool.init(cfg.num_threads);
         ws.max_batch = 0;
-        ws.ensure(cfg, is_gen3 ? tok::SEQ_LEN_V3 : tok::SEQ_LEN);
+        ws.ensure(cfg, is_gen5 ? tok::SEQ_LEN_V5 : (is_gen3 ? tok::SEQ_LEN_V3 : tok::SEQ_LEN));
 
         size_t emb_n = static_cast<size_t>(cfg.vocab_size) * cfg.d_model;
         embed_q8.resize(emb_n);
@@ -265,6 +274,16 @@ struct BitLoopModel {
         } else {
             rank_emb.clear();
             file_emb.clear();
+        }
+        if (is_gen5) {
+            if (!read_f32_vec(is, atk_emb) || !read_f32_vec(is, def_emb) ||
+                !read_f32_vec(is, pin_emb) || !read_f32_vec(is, undef_emb)) return false;
+            if (atk_emb.size() != static_cast<size_t>(5) * cfg.d_model ||
+                def_emb.size() != static_cast<size_t>(5) * cfg.d_model ||
+                pin_emb.size() != static_cast<size_t>(2) * cfg.d_model ||
+                undef_emb.size() != static_cast<size_t>(2) * cfg.d_model) return false;
+        } else {
+            atk_emb.clear(); def_emb.clear(); pin_emb.clear(); undef_emb.clear();
         }
 
         prelude.resize(cfg.prelude_layers);
@@ -287,6 +306,15 @@ struct BitLoopModel {
         mtp_adapters.resize(cfg.mtp_heads);
         for (int32_t m = 0; m < cfg.mtp_heads; ++m)
             if (!(is_gen3 ? mtp_adapters[m].read_bin_1b(is) : mtp_adapters[m].read_bin(is))) return false;
+        if (is_gen5) {
+            std::vector<float> hb_vec;
+            if (!read_f32_vec(is, halt_w) || !read_f32_vec(is, hb_vec)) return false;
+            if (halt_w.size() != static_cast<size_t>(cfg.d_model) || hb_vec.size() != 1) return false;
+            halt_b = hb_vec[0];
+        } else {
+            halt_w.clear();
+            halt_b = 0.0f;
+        }
 
         allocate_states();
         return true;
@@ -383,7 +411,9 @@ struct BitLoopModel {
         } else {
             const int32_t kv_dim = cfg.n_kv_heads * Hd;
             const int32_t kv_mul = H / cfg.n_kv_heads;
-            const bool do_bidir = is_gen2 && start_pos < tok::BIDIR_PREFIX && B > 1;
+            const int32_t bidir_lim = is_gen5 ? tok::BIDIR_PREFIX_V5 : tok::BIDIR_PREFIX;
+            const int32_t sq_off = is_gen5 ? tok::BOARD_OFF_V5 : 0;
+            const bool do_bidir = is_gen2 && start_pos < bidir_lim && B > 1;
             auto gqa_attend = [&](int32_t b, int32_t pos, int32_t j_end) {
                 float* qb = ws.q.ptr() + b * D;
                 int32_t ctx_len = std::min(j_end + 1, st.window_size);
@@ -412,9 +442,10 @@ struct BitLoopModel {
 #endif
                             { for (int32_t i = 0; i < Hd; ++i) dot += qh[i] * kt[i]; }
                             float s = dot * inv_sqrt_hd;
-                            if (!blk.rel_bias.empty() && pos < 64 && t < 64) {
-                                int32_t dr = (pos >> 3) - (t >> 3) + 7;
-                                int32_t dc = (pos & 7) - (t & 7) + 7;
+                            int32_t sq_p = pos - sq_off, sq_t = t - sq_off;
+                            if (!blk.rel_bias.empty() && sq_p >= 0 && sq_p < 64 && sq_t >= 0 && sq_t < 64) {
+                                int32_t dr = (sq_p >> 3) - (sq_t >> 3) + 7;
+                                int32_t dc = (sq_p & 7) - (sq_t & 7) + 7;
                                 s += blk.rel_bias[(h * 15 + dr) * 15 + dc];
                             }
                             scores[t] = s;
@@ -490,7 +521,7 @@ struct BitLoopModel {
                 int32_t max_pos = start_pos + B - 1;
                 for (int32_t b = 0; b < B; ++b) {
                     int32_t pos = start_pos + b;
-                    int32_t j_end = (pos < tok::BIDIR_PREFIX) ? std::min(max_pos, tok::BIDIR_PREFIX - 1) : pos;
+                    int32_t j_end = (pos < bidir_lim) ? std::min(max_pos, bidir_lim - 1) : pos;
                     gqa_attend(b, pos, j_end);
                 }
             } else {
@@ -529,11 +560,13 @@ struct BitLoopModel {
     int32_t forward_tokens(const std::vector<int32_t>& token_ids, int32_t start_pos,
                            int32_t target_loops, bool enable_early_exit,
                            std::vector<float>& main_hidden_out,
-                           std::vector<std::vector<float>>& mtp_hidden_out) {
+                           std::vector<std::vector<float>>& mtp_hidden_out,
+                           const uint8_t* sq_feat64 = nullptr) {
         const int32_t B = static_cast<int32_t>(token_ids.size());
         const int32_t D = cfg.d_model;
         const size_t bD = static_cast<size_t>(B) * D;
         const int32_t loops = std::max(1, std::min(target_loops, cfg.max_loops));
+        const int32_t sq_off = is_gen5 ? tok::BOARD_OFF_V5 : 0;
         ws.ensure(cfg, B);
 
         for (int32_t b = 0; b < B; ++b) {
@@ -541,10 +574,21 @@ struct BitLoopModel {
             float sc = embed_scales[tid];
             const int8_t* src = embed_q8.ptr() + static_cast<size_t>(tid) * D;
             int32_t abs_pos = start_pos + b;
-            if (is_gen2 && abs_pos < 64) {
-                const float* re = rank_emb.data() + static_cast<size_t>(abs_pos >> 3) * D;
-                const float* fe = file_emb.data() + static_cast<size_t>(abs_pos & 7) * D;
-                for (int32_t i = 0; i < D; ++i) ws.x[b * D + i] = static_cast<float>(src[i]) * sc + re[i] + fe[i];
+            if (is_gen2 && abs_pos >= sq_off && abs_pos < sq_off + 64) {
+                int32_t sq = abs_pos - sq_off;
+                const float* re = rank_emb.data() + static_cast<size_t>(sq >> 3) * D;
+                const float* fe = file_emb.data() + static_cast<size_t>(sq & 7) * D;
+                if (is_gen5 && sq_feat64) {
+                    uint8_t f = sq_feat64[sq];
+                    const float* ae = atk_emb.data() + static_cast<size_t>(std::min(4, int(f & 7))) * D;
+                    const float* de = def_emb.data() + static_cast<size_t>(std::min(4, int((f >> 3) & 7))) * D;
+                    const float* pe = pin_emb.data() + static_cast<size_t>((f >> 6) & 1) * D;
+                    const float* ue = undef_emb.data() + static_cast<size_t>((f >> 7) & 1) * D;
+                    for (int32_t i = 0; i < D; ++i)
+                        ws.x[b * D + i] = static_cast<float>(src[i]) * sc + re[i] + fe[i] + ae[i] + de[i] + pe[i] + ue[i];
+                } else {
+                    for (int32_t i = 0; i < D; ++i) ws.x[b * D + i] = static_cast<float>(src[i]) * sc + re[i] + fe[i];
+                }
             } else {
                 for (int32_t i = 0; i < D; ++i) ws.x[b * D + i] = static_cast<float>(src[i]) * sc;
             }
@@ -721,6 +765,37 @@ struct BitLoopModel {
                 else               compute_logits_range<4>(qptr, ws.d_pad, sptr, scptr, lptr, v0, v1);
             });
         }
+    }
+
+    float eval_p_halt(const float* h) const {
+        if (halt_w.empty()) return 1.0f;
+        float z = halt_b;
+        for (int32_t i = 0; i < cfg.d_model; ++i) z += halt_w[i] * h[i];
+        return sigmoid(z);
+    }
+
+    struct PrefixSnap {
+        std::vector<LayerState> pre, coda;
+        std::vector<std::vector<LayerState>> core;
+        int32_t len = 0;
+    };
+    PrefixSnap snapshot_prefix(int32_t len, int32_t loops) const {
+        PrefixSnap s;
+        s.len = len;
+        s.pre = prelude_states;
+        s.coda = coda_states;
+        s.core.resize(loops);
+        for (int32_t r = 0; r < loops; ++r) s.core[r] = core_states[r];
+        return s;
+    }
+    void restore_prefix(const PrefixSnap& s) {
+        for (size_t i = 0; i < s.pre.size() && i < prelude_states.size(); ++i)
+            prelude_states[i].copy_prefix_from(s.pre[i], s.len);
+        for (size_t r = 0; r < s.core.size() && r < core_states.size(); ++r)
+            for (size_t i = 0; i < s.core[r].size() && i < core_states[r].size(); ++i)
+                core_states[r][i].copy_prefix_from(s.core[r][i], s.len);
+        for (size_t i = 0; i < s.coda.size() && i < coda_states.size(); ++i)
+            coda_states[i].copy_prefix_from(s.coda[i], s.len);
     }
 
     void print_memory_report() const {
@@ -1006,9 +1081,122 @@ struct NodeEval {
     std::vector<MoveProb> top_moves;
 };
 
+struct ZobristTT {
+    struct Entry {
+        uint64_t key = 0;
+        uint16_t top_tok[6] = {};
+        uint8_t  top_p[6] = {};
+        uint8_t  n_top = 0;
+        uint8_t  depth = 0;
+        uint16_t best_tok = 0;
+        uint32_t visits = 0;
+        float    value = 0.0f;
+    };
+    std::vector<Entry> table;
+    size_t mask = 0;
+    uint64_t hits = 0, stores = 0;
+
+    explicit ZobristTT(size_t mb = 128) { resize_mb(mb); }
+    void resize_mb(size_t mb) {
+        size_t bytes = std::max<size_t>(1, mb) * 1024ULL * 1024ULL;
+        size_t cap = 1024;
+        while ((cap << 1) * sizeof(Entry) <= bytes) cap <<= 1;
+        table.assign(cap, Entry{});
+        mask = cap - 1;
+        hits = 0; stores = 0;
+    }
+    void clear() {
+        std::fill(table.begin(), table.end(), Entry{});
+        hits = 0; stores = 0;
+    }
+    const Entry* probe(uint64_t key) {
+        if (table.empty()) return nullptr;
+        const Entry& e = table[key & mask];
+        if (e.key == key) { ++hits; return &e; }
+        return nullptr;
+    }
+    void store(uint64_t key, uint16_t best_tok, float value, uint32_t visits, uint8_t depth,
+               const std::vector<MoveProb>& tops) {
+        if (table.empty()) return;
+        Entry& e = table[key & mask];
+        if (e.key == key && e.depth > depth && e.visits > visits) return;
+        e.key = key;
+        e.best_tok = best_tok;
+        e.value = value;
+        e.visits = visits;
+        e.depth = depth;
+        e.n_top = static_cast<uint8_t>(std::min<size_t>(6, tops.size()));
+        for (uint8_t i = 0; i < e.n_top; ++i) {
+            e.top_tok[i] = tops[i].tok_id;
+            e.top_p[i] = static_cast<uint8_t>(std::max(0, std::min(255, int(std::lround(tops[i].prob * 255.0f)))));
+        }
+        ++stores;
+    }
+};
+
+struct RefuteResult {
+    uint16_t r_worst_tok = tok::EOS;
+    uint16_t c_tok = tok::SYM_C0;
+    float q_after = 0.0f;
+};
+
+static RefuteResult analyze_refutation(const ChessBoard& board, const Move& mv,
+                                       float q_best, const std::vector<uint64_t>& pos_history) {
+    RefuteResult rr;
+    const float mat_before = static_cast<float>(board.material_diff_stm());
+    ChessBoard nb = board;
+    nb.make_move(mv);
+    uint64_t nh = nb.zobrist_hash();
+    bool is_rep = std::find(pos_history.begin(), pos_history.end(), nh) != pos_history.end();
+    auto opp = nb.generate_legal();
+    if (opp.empty()) {
+        rr.q_after = nb.in_check(nb.white_to_move) ? 100.0f : 0.0f;
+        rr.r_worst_tok = tok::EOS;
+        rr.c_tok = (is_rep && mat_before >= 1.0f) ? tok::SYM_C3 : tok::SYM_C0;
+        return rr;
+    }
+    struct OppC { int pre; Move m; };
+    std::vector<OppC> oc;
+    oc.reserve(opp.size());
+    for (const auto& om : opp) {
+        if (om.promo != 0 && om.promo != 5) continue;
+        int sc = ((om.flags & 3) || om.promo) ? (1000 + nb.mvv_lva_score(om)) : nb.static_eval_move_1ply(om);
+        oc.push_back({sc, om});
+    }
+    if (oc.empty()) oc.push_back({0, opp[0]});
+    std::sort(oc.begin(), oc.end(), [](const OppC& a, const OppC& b) { return a.pre > b.pre; });
+    size_t k = std::min<size_t>(6, oc.size());
+    float best_opp_q = -1e9f;
+    Move worst_r = oc[0].m;
+    for (size_t i = 0; i < k; ++i) {
+        ChessBoard b2 = nb;
+        b2.make_move(oc[i].m);
+        float rq = -qsearch_material(b2, 2, -1e9f, 1e9f);
+        if (rq > best_opp_q) { best_opp_q = rq; worst_r = oc[i].m; }
+    }
+    rr.r_worst_tok = tok::move_vocab().encode(worst_r.to_uci());
+    if (rr.r_worst_tok == tok::UNK) rr.r_worst_tok = tok::EOS;
+    rr.q_after = -best_opp_q;
+    if (is_rep && mat_before >= 1.0f) rr.c_tok = tok::SYM_C3;
+    else if ((rr.q_after - mat_before) <= -2.0f || (q_best - rr.q_after) >= 2.0f) rr.c_tok = tok::SYM_C1;
+    else {
+        auto th = nb.detect_tactical_threat();
+        if (th.threat_type_tok == tok::TAC_FORK || th.threat_type_tok == tok::TAC_SKEWER || (rr.q_after - mat_before) <= -1.0f)
+            rr.c_tok = tok::SYM_C2;
+        else
+            rr.c_tok = tok::SYM_C0;
+    }
+    return rr;
+}
+
+using InfoCb = std::function<void(const std::string&)>;
+
 static NodeEval evaluate_node_fast(BitLoopModel& model, const ChessBoard& board,
                                    const std::array<uint16_t, 4>& last4,
-                                   int elo, double clk_sec, double base_sec, int top_k, int ply) {
+                                   int elo, double clk_sec, double base_sec, int top_k, int ply,
+                                   ZobristTT* tt = nullptr,
+                                   const std::array<uint16_t, tok::LAST12_LEN_V5>* last12 = nullptr,
+                                   int rep_cnt = 0) {
     NodeEval ne;
     auto legal = board.generate_legal();
     ne.n_legal = static_cast<int>(legal.size());
@@ -1023,28 +1211,71 @@ static NodeEval evaluate_node_fast(BitLoopModel& model, const ChessBoard& board,
         return ne;
     }
 
-    uint16_t in78[tok::IN_LEN];
-    board.encode_input(tok::elo_to_tok(elo), tok::clk_to_tok(clk_sec, base_sec), last4, in78);
-    std::vector<int32_t> prompt(in78, in78 + tok::IN_LEN);
+    uint64_t zk = board.zobrist_hash();
+    if (tt) {
+        if (const auto* e = tt->probe(zk)) {
+            if (e->n_top > 0) {
+                std::vector<MoveProb> cached;
+                for (uint8_t i = 0; i < e->n_top; ++i) {
+                    for (const auto& lm : legal) {
+                        uint16_t id = tok::move_vocab().encode(lm.to_uci());
+                        if (id == e->top_tok[i]) {
+                            cached.push_back({lm, id, std::max(0.01f, float(e->top_p[i]) / 255.0f)});
+                            break;
+                        }
+                    }
+                }
+                if (!cached.empty()) {
+                    float ps = 0.0f;
+                    for (auto& mp : cached) ps += mp.prob;
+                    for (auto& mp : cached) mp.prob /= ps;
+                    ne.value = e->value;
+                    ne.top_moves = std::move(cached);
+                    return ne;
+                }
+            }
+        }
+    }
+
     std::vector<float> main_h;
     std::vector<std::vector<float>> mtp_h;
-    int32_t prefill_loops = std::min(tok::R_PREFILL, model.cfg.max_loops);
-    model.reset_states();
-    model.forward_tokens(prompt, 0, prefill_loops, false, main_h, mtp_h);
+    const float* h = nullptr;
+    float ev_exp = 0.0f;
+    if (model.is_gen5) {
+        uint16_t in95[tok::IN_LEN_V5];
+        uint8_t feat64[64];
+        std::array<uint16_t, tok::LAST12_LEN_V5> l12;
+        if (last12) l12 = *last12;
+        else { l12.fill(tok::PAD); for (int i = 0; i < 4; ++i) l12[8 + i] = last4[i]; }
+        board.encode_input_v5(tok::elo_to_tok(elo), tok::clk_to_tok(clk_sec, base_sec), rep_cnt, l12, in95, feat64);
+        std::vector<int32_t> prompt(in95, in95 + tok::IN_LEN_V5);
+        prompt.push_back(tok::SYM_D);
+        int32_t prefill_loops = std::min(tok::R_PREFILL_V5, model.cfg.max_loops);
+        model.reset_states();
+        model.forward_tokens(prompt, 0, prefill_loops, false, main_h, mtp_h, feat64);
+        h = main_h.data() + static_cast<size_t>(tok::IN_LEN_V5) * model.cfg.d_model;
+    } else {
+        uint16_t in78[tok::IN_LEN];
+        board.encode_input(tok::elo_to_tok(elo), tok::clk_to_tok(clk_sec, base_sec), last4, in78);
+        std::vector<int32_t> prompt(in78, in78 + tok::IN_LEN);
+        int32_t prefill_loops = std::min(tok::R_PREFILL, model.cfg.max_loops);
+        model.reset_states();
+        model.forward_tokens(prompt, 0, prefill_loops, false, main_h, mtp_h);
+        h = main_h.data() + static_cast<size_t>(tok::IN_LEN - 1) * model.cfg.d_model;
+        static const std::vector<uint16_t> ev_cands = {
+            tok::EV_BASE + 0, tok::EV_BASE + 1, tok::EV_BASE + 2, tok::EV_BASE + 3,
+            tok::EV_BASE + 4, tok::EV_BASE + 5, tok::EV_BASE + 6, tok::EV_BASE + 7,
+            tok::EV_BASE + 8, tok::EV_BASE + 9, tok::EV_BASE + 10
+        };
+        std::vector<float> ev_logits;
+        model.score_candidates(h, ev_cands, ev_logits);
+        ev_exp = eval_expect_from_logits(ev_logits);
+    }
 
-    const float* h = main_h.data() + static_cast<size_t>(tok::IN_LEN - 1) * model.cfg.d_model;
-    static const std::vector<uint16_t> ev_cands = {
-        tok::EV_BASE + 0, tok::EV_BASE + 1, tok::EV_BASE + 2, tok::EV_BASE + 3,
-        tok::EV_BASE + 4, tok::EV_BASE + 5, tok::EV_BASE + 6, tok::EV_BASE + 7,
-        tok::EV_BASE + 8, tok::EV_BASE + 9, tok::EV_BASE + 10
-    };
-    std::vector<float> ev_logits;
-    model.score_candidates(h, ev_cands, ev_logits);
-    float ev_exp = eval_expect_from_logits(ev_logits);
     ChessBoard qb = board;
     float q_mat = qsearch_material(qb, 4, -1e9f, 1e9f);
     float mat_val = std::tanh(q_mat / 6.0f);
-    float val = 0.85f * (0.40f * ev_exp + 0.60f * mat_val);
+    float val = model.is_gen5 ? (0.85f * mat_val) : (0.85f * (0.40f * ev_exp + 0.60f * mat_val));
     if (q_mat >= 3.0f) val += 0.04f * opp_king_edge_dist(board);
     if (q_mat >= 5.0f) val += 0.03f * static_cast<float>(14 - manhattan_king_dist(board)) / 14.0f;
     ne.value = std::max(-0.85f, std::min(0.85f, val));
@@ -1061,6 +1292,9 @@ static NodeEval evaluate_node_fast(BitLoopModel& model, const ChessBoard& board,
     std::sort(all_ranked.begin(), all_ranked.end(),
               [](const MoveProb& a, const MoveProb& b) { return a.prob > b.prob; });
     ne.top_moves = select_puct_candidates(board, all_ranked, top_k);
+    if (tt && !ne.top_moves.empty()) {
+        tt->store(zk, ne.top_moves[0].tok_id, ne.value, 1, static_cast<uint8_t>(std::max(1, 4 - ply)), ne.top_moves);
+    }
     return ne;
 }
 
@@ -1069,7 +1303,11 @@ static void run_puct_search(BitLoopModel& model, const ChessBoard& root_board,
                             int elo, double clk_sec, double base_sec,
                             int32_t budget, float root_ev_exp,
                             const std::vector<uint64_t>& pos_history,
-                            const std::vector<MoveProb>& root_priors, SearchResult& res) {
+                            const std::vector<MoveProb>& root_priors, SearchResult& res,
+                            ZobristTT* tt = nullptr,
+                            const std::atomic<bool>* stop_flag = nullptr,
+                            int64_t max_ms = 0,
+                            const InfoCb& info_cb = nullptr) {
     constexpr float kCpuct = 1.25f;
     constexpr int kRootK = 6, kChildK = 4;
 
@@ -1132,8 +1370,14 @@ static void run_puct_search(BitLoopModel& model, const ChessBoard& root_board,
         return (nodes[c].val_cnt > 0) ? (nodes[c].value_sum / static_cast<float>(nodes[c].val_cnt)) : 0.0f;
     };
 
+    auto t_start = std::chrono::steady_clock::now();
     int32_t sims = 0;
     for (int32_t s = 0; s < budget; ++s) {
+        if (stop_flag && stop_flag->load(std::memory_order_relaxed)) break;
+        if (max_ms > 0 && s > 0) {
+            int64_t el = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t_start).count();
+            if (el >= max_ms) break;
+        }
         int cur = 0;
         while (nodes[cur].expanded && !nodes[cur].terminal && nodes[cur].n_children > 0) {
             int fc = nodes[cur].first_child, nc = nodes[cur].n_children;
@@ -1164,7 +1408,7 @@ static void run_puct_search(BitLoopModel& model, const ChessBoard& root_board,
             leaf_val = nodes[cur].terminal_val;
         } else {
             NodeEval ne = evaluate_node_fast(model, nodes[cur].board, nodes[cur].last4,
-                                             elo, clk_sec, base_sec, kChildK, nodes[cur].ply);
+                                             elo, clk_sec, base_sec, kChildK, nodes[cur].ply, tt);
             leaf_val = ne.value;
             nodes[cur].n_legal = ne.n_legal;
             if (ne.terminal) {
@@ -1211,8 +1455,29 @@ static void run_puct_search(BitLoopModel& model, const ChessBoard& root_board,
             }
             b = p;
         }
+        if (info_cb && (s == 0 || (s + 1) % 8 == 0)) {
+            int64_t el = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t_start).count();
+            int fc0 = nodes[0].first_child, nc0 = nodes[0].n_children;
+            if (nc0 > 0) {
+                int bc = fc0;
+                for (int c = fc0 + 1; c < fc0 + nc0; ++c) if (child_q(c) > child_q(bc)) bc = c;
+                std::ostringstream is;
+                int cp = static_cast<int>(std::lround(child_q(bc) * 600.0f));
+                if (std::fabs(child_q(bc)) >= 50.0f) cp = (child_q(bc) > 0 ? 30000 : -30000);
+                is << "info depth " << std::max(1, nodes[bc].ply) << " nodes " << sims
+                   << " score cp " << cp << " time " << el << " pv " << nodes[bc].move_from_parent.to_uci();
+                info_cb(is.str());
+            }
+        }
     }
     res.nodes_used = std::max(1, sims);
+    if (tt && nodes[0].n_children > 0) {
+        int fc0 = nodes[0].first_child, nc0 = nodes[0].n_children;
+        int bc = fc0;
+        for (int c = fc0 + 1; c < fc0 + nc0; ++c) if (nodes[c].visits > nodes[bc].visits) bc = c;
+        tt->store(root_board.zobrist_hash(), nodes[bc].tok_from_parent, child_q(bc),
+                  static_cast<uint32_t>(nodes[0].visits), static_cast<uint8_t>(std::min(255, sims / 4)), root_top);
+    }
 
     // Root selection: shortest proven winning mate first, else Q + 0.18*prior + 0.08*visit_ratio avoiding proven losses
     int fc = nodes[0].first_child, nc = nodes[0].n_children;
@@ -1282,12 +1547,151 @@ static uint16_t pick_candidate(BitLoopModel& model, const float* h,
     return cands[argmax_idx(logits)];
 }
 
+static SearchResult infer_v5_symbolic(BitLoopModel& model, const ChessBoard& board,
+                                      const std::array<uint16_t, tok::LAST12_LEN_V5>& last12,
+                                      int rep_cnt, int elo, double clk_sec, double base_sec,
+                                      bool enable_search, const std::vector<uint64_t>& pos_history,
+                                      int32_t fixed_nodes, ZobristTT* tt,
+                                      const std::atomic<bool>* stop_flag = nullptr,
+                                      int64_t max_ms = 0, const InfoCb& info_cb = nullptr) {
+    auto t0 = std::chrono::steady_clock::now();
+    SearchResult res;
+    auto legal = board.generate_legal();
+    if (legal.empty()) return res;
+
+    std::vector<uint16_t> mv_cands;
+    mv_cands.reserve(legal.size());
+    for (const auto& m : legal) mv_cands.push_back(tok::move_vocab().encode(m.to_uci()));
+    std::array<uint16_t, 4> last4 = {last12[8], last12[9], last12[10], last12[11]};
+
+    // Prefill fixed prefix [0..94] ONCE at Ra=2 and snapshot KV/GLA cache.
+    uint16_t in95[tok::IN_LEN_V5];
+    uint8_t feat64[64];
+    board.encode_input_v5(tok::elo_to_tok(elo), tok::clk_to_tok(clk_sec, base_sec), rep_cnt, last12, in95, feat64);
+    std::vector<int32_t> prompt(in95, in95 + tok::IN_LEN_V5);
+    std::vector<float> main_h;
+    std::vector<std::vector<float>> mtp_h;
+    int32_t loops = std::min(tok::R_PREFILL_V5, model.cfg.max_loops);
+    model.reset_states();
+    model.forward_tokens(prompt, 0, loops, false, main_h, mtp_h, feat64);
+    res.loops_used = loops;
+
+    // Best 4-ply qsearch reference for refutation classification (<C0..C3>).
+    float q_best = -1e9f;
+    for (const auto& lm : legal) {
+        if (lm.promo != 0 && lm.promo != 5) continue;
+        ChessBoard nb = board;
+        nb.make_move(lm);
+        float q = -qsearch_material(nb, 2, -1e9f, 1e9f);
+        if (q > q_best) q_best = q;
+    }
+
+    int32_t pos = tok::IN_LEN_V5;
+    model.forward_tokens({tok::SYM_D}, pos++, loops, false, main_h, mtp_h);
+    std::unordered_set<uint16_t> tabu;
+    std::ostringstream ts;
+    ts << "<thinking>";
+    constexpr int kMaxRounds = 3;
+    std::vector<float> draft_logits;
+    for (int round = 0; round < kMaxRounds; ++round) {
+        std::vector<uint16_t> allowed;
+        allowed.reserve(mv_cands.size());
+        for (uint16_t id : mv_cands) if (tabu.find(id) == tabu.end()) allowed.push_back(id);
+        if (allowed.empty()) allowed = mv_cands;
+        model.score_candidates(main_h.data(), allowed, draft_logits);
+        uint16_t d_tok = allowed[argmax_idx(draft_logits)];
+        Move d_mv = legal[0];
+        for (size_t i = 0; i < legal.size(); ++i) if (mv_cands[i] == d_tok) { d_mv = legal[i]; break; }
+
+        RefuteResult rr = analyze_refutation(board, d_mv, q_best, pos_history);
+        ts << " <D> " << d_mv.to_uci() << " <R> " << tok::token_name(rr.r_worst_tok)
+           << " " << tok::token_name(rr.c_tok);
+        if (pos + 4 >= model.cfg.window_size) break;
+        model.forward_tokens({d_tok, tok::SYM_R, rr.r_worst_tok, rr.c_tok}, pos, loops, false, main_h, mtp_h);
+        pos += 4;
+        float p_halt = model.eval_p_halt(main_h.data());
+        int64_t el = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+        bool stopped = (stop_flag && stop_flag->load(std::memory_order_relaxed)) || (max_ms > 0 && el >= max_ms);
+        bool keep_going = (rr.c_tok != tok::SYM_C0) && (round + 1 < kMaxRounds) && !stopped && (pos + 3 < model.cfg.window_size);
+        if (rr.c_tok != tok::SYM_C0) tabu.insert(d_tok);
+        if (!keep_going && p_halt < 0.5f && round + 1 < kMaxRounds && rr.c_tok != tok::SYM_C0 && !stopped) keep_going = true;
+        if (keep_going) {
+            ts << " <L>";
+            if (info_cb) info_cb("info string " + ts.str());
+            model.forward_tokens({tok::SYM_L, tok::SYM_D}, pos, loops, false, main_h, mtp_h);
+            pos += 2;
+        } else {
+            ts << " <H>";
+            model.forward_tokens({tok::SYM_H, tok::SYM_M}, pos, loops, false, main_h, mtp_h);
+            pos += 2;
+            break;
+        }
+    }
+
+    std::vector<float> mv_logits;
+    model.score_candidates(main_h.data(), mv_cands, mv_logits);
+    // Lightly suppress tabu blunder moves if safe alternatives exist
+    if (!tabu.empty() && tabu.size() < mv_cands.size()) {
+        for (size_t i = 0; i < mv_cands.size(); ++i) if (tabu.find(mv_cands[i]) != tabu.end()) mv_logits[i] -= 8.0f;
+    }
+    auto probs = softmax_vec(mv_logits);
+    res.ranked_moves.reserve(legal.size());
+    for (size_t i = 0; i < legal.size(); ++i) res.ranked_moves.push_back({legal[i], mv_cands[i], probs[i]});
+    std::sort(res.ranked_moves.begin(), res.ranked_moves.end(),
+              [](const MoveProb& a, const MoveProb& b) { return a.prob > b.prob; });
+    res.pv = {res.ranked_moves[0].move.to_uci()};
+
+    if (enable_search) {
+        Move m_forced;
+        if (find_mate_in_1(board, legal, m_forced) || find_mate_in_2(board, legal, m_forced)) {
+            std::string muci = m_forced.to_uci();
+            uint16_t mtok = tok::move_vocab().encode(muci);
+            for (size_t i = 0; i < res.ranked_moves.size(); ++i) {
+                if (res.ranked_moves[i].tok_id == mtok) { std::swap(res.ranked_moves[0], res.ranked_moves[i]); break; }
+            }
+            res.pv = {muci};
+            res.nodes_used = 1;
+        } else {
+            auto puct_probs = softmax_vec(mv_logits, kTpuct);
+            std::vector<MoveProb> puct_ranked;
+            for (size_t i = 0; i < legal.size(); ++i) puct_ranked.push_back({legal[i], mv_cands[i], puct_probs[i]});
+            std::sort(puct_ranked.begin(), puct_ranked.end(),
+                      [](const MoveProb& a, const MoveProb& b) { return a.prob > b.prob; });
+            std::vector<float> flat_t(5, 0.2f);
+            int32_t budget = (fixed_nodes > 0)
+                ? fixed_nodes
+                : compute_complexity_budget(flat_t, puct_ranked, board.in_check(board.white_to_move), board.material_diff_stm());
+            if (budget > 1 && puct_ranked.size() > 1) {
+                run_puct_search(model, board, last4, elo, clk_sec, base_sec, budget, 0.0f,
+                                pos_history, puct_ranked, res, tt, stop_flag, max_ms, info_cb);
+            }
+        }
+    }
+    ts << " <M> " << res.ranked_moves[0].move.to_uci() << " </thinking>";
+    res.thinking_str = ts.str();
+    res.elapsed_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    return res;
+}
+
 static SearchResult infer_position(BitLoopModel& model, const ChessBoard& board,
                                    const std::array<uint16_t, 4>& last4,
                                    int elo, double clk_sec, double base_sec,
                                    bool enable_search = true,
                                    const std::vector<uint64_t>& pos_history = {},
-                                   int32_t fixed_nodes = 0) {
+                                   int32_t fixed_nodes = 0,
+                                   ZobristTT* tt = nullptr,
+                                   const std::array<uint16_t, tok::LAST12_LEN_V5>* last12 = nullptr,
+                                   int rep_cnt = 0,
+                                   const std::atomic<bool>* stop_flag = nullptr,
+                                   int64_t max_ms = 0,
+                                   const InfoCb& info_cb = nullptr) {
+    if (model.is_gen5) {
+        std::array<uint16_t, tok::LAST12_LEN_V5> l12;
+        if (last12) l12 = *last12;
+        else { l12.fill(tok::PAD); for (int i = 0; i < 4; ++i) l12[8 + i] = last4[i]; }
+        return infer_v5_symbolic(model, board, l12, rep_cnt, elo, clk_sec, base_sec,
+                                 enable_search, pos_history, fixed_nodes, tt, stop_flag, max_ms, info_cb);
+    }
     auto t0 = std::chrono::steady_clock::now();
     SearchResult res;
     auto legal = board.generate_legal();
@@ -1514,18 +1918,24 @@ static SearchResult infer_position(BitLoopModel& model, const ChessBoard& board,
 
 static bool apply_moves_str(const std::string& moves_str, ChessBoard& board,
                             std::array<uint16_t, 4>& last4,
-                            std::vector<uint64_t>* pos_history = nullptr) {
+                            std::vector<uint64_t>* pos_history = nullptr,
+                            std::array<uint16_t, tok::LAST12_LEN_V5>* last12 = nullptr) {
     last4 = {tok::PAD, tok::PAD, tok::PAD, tok::PAD};
-    if (pos_history) { pos_history->clear(); pos_history->push_back(board_hash(board)); }
+    if (last12) last12->fill(tok::PAD);
+    if (pos_history) { pos_history->clear(); pos_history->push_back(board.zobrist_hash()); }
     std::istringstream iss(moves_str);
     std::string uci;
     while (iss >> uci) {
         Move mv;
         if (!board.find_uci_move(uci, mv)) return false;
         board.make_move(mv);
-        if (pos_history) pos_history->push_back(board_hash(board));
-        last4[0] = last4[1]; last4[1] = last4[2]; last4[2] = last4[3];
-        last4[3] = tok::move_vocab().encode(uci);
+        if (pos_history) pos_history->push_back(board.zobrist_hash());
+        uint16_t mt = tok::move_vocab().encode(uci);
+        last4[0] = last4[1]; last4[1] = last4[2]; last4[2] = last4[3]; last4[3] = mt;
+        if (last12) {
+            for (int k = 0; k < tok::LAST12_LEN_V5 - 1; ++k) (*last12)[k] = (*last12)[k + 1];
+            (*last12)[tok::LAST12_LEN_V5 - 1] = mt;
+        }
     }
     return true;
 }
@@ -1539,15 +1949,31 @@ static void maybe_human_pace(uint16_t t_tok, double clk_ms, double elapsed_ms) {
     if (rem > 1.0) std::this_thread::sleep_for(std::chrono::milliseconds(static_cast<int>(rem)));
 }
 
-static int run_uci(const std::string& model_path, int elo, bool human_pacing, bool enable_search) {
+static int run_uci(const std::string& model_path, int elo, bool human_pacing, bool enable_search, size_t hash_mb = 128) {
     BitLoopModel model;
     if (!model.load_bl15(model_path)) {
-        std::cerr << "Failed to load .bl15 model: " << model_path << "\n";
+        std::cerr << "Failed to load model: " << model_path << "\n";
         return 1;
     }
+    ZobristTT tt(hash_mb);
+    bool ponder_enabled = true;
     ChessBoard board = ChessBoard::startpos();
     std::array<uint16_t, 4> last4 = {tok::PAD, tok::PAD, tok::PAD, tok::PAD};
-    std::vector<uint64_t> pos_history = {board_hash(board)};
+    std::array<uint16_t, tok::LAST12_LEN_V5> last12;
+    last12.fill(tok::PAD);
+    std::vector<uint64_t> pos_history = {board.zobrist_hash()};
+
+    std::mutex io_mu;
+    std::atomic<bool> stop_flag{false};
+    std::thread search_thr;
+    auto join_search = [&]() {
+        stop_flag.store(true, std::memory_order_relaxed);
+        if (search_thr.joinable()) search_thr.join();
+    };
+    auto emit = [&](const std::string& line) {
+        std::lock_guard<std::mutex> lk(io_mu);
+        std::cout << line << "\n" << std::flush;
+    };
 
     std::string line;
     while (std::getline(std::cin, line)) {
@@ -1556,23 +1982,49 @@ static int run_uci(const std::string& model_path, int elo, bool human_pacing, bo
         std::string cmd;
         if (!(iss >> cmd)) continue;
         if (cmd == "uci") {
-            std::cout << "id name BitLoop-Chess\n"
-                      << "id author BitLoop\n"
-                      << "option name Elo type spin default " << elo << " min 600 max 2500\n"
-                      << "uciok\n" << std::flush;
+            emit(std::string("id name BitLoop-Chess") + (model.is_gen5 ? "-Gen5" : "") +
+                 "\nid author BitLoop"
+                 "\noption name Elo type spin default " + std::to_string(elo) + " min 600 max 2500"
+                 "\noption name Hash type spin default " + std::to_string(hash_mb) + " min 1 max 1024"
+                 "\noption name Ponder type check default true\nuciok");
+        } else if (cmd == "setoption") {
+            std::string kw, name, vkw, val;
+            if (iss >> kw >> name && kw == "name") {
+                if (iss >> vkw >> val && vkw == "value") {
+                    if (name == "Hash") {
+                        join_search();
+                        hash_mb = static_cast<size_t>(std::max(1, std::min(1024, std::atoi(val.c_str()))));
+                        tt.resize_mb(hash_mb);
+                    } else if (name == "Elo") {
+                        elo = std::max(600, std::min(2500, std::atoi(val.c_str())));
+                    } else if (name == "Ponder") {
+                        ponder_enabled = (val == "true" || val == "1");
+                    }
+                }
+            }
         } else if (cmd == "isready") {
-            std::cout << "readyok\n" << std::flush;
+            emit("readyok");
         } else if (cmd == "ucinewgame") {
+            join_search();
             board = ChessBoard::startpos();
             last4 = {tok::PAD, tok::PAD, tok::PAD, tok::PAD};
-            pos_history = {board_hash(board)};
+            last12.fill(tok::PAD);
+            pos_history = {board.zobrist_hash()};
+            tt.clear();
             model.reset_states();
+        } else if (cmd == "stop") {
+            join_search();
+        } else if (cmd == "ponderhit") {
+            // Ponder already populated ZobristTT; stop ponder thread then leave ready for normal go.
+            join_search();
         } else if (cmd == "position") {
+            join_search();
             std::string sub;
             iss >> sub;
             if (sub == "startpos") {
                 board = ChessBoard::startpos();
                 last4 = {tok::PAD, tok::PAD, tok::PAD, tok::PAD};
+                last12.fill(tok::PAD);
             } else if (sub == "fen") {
                 std::string fen, part;
                 for (int i = 0; i < 6 && (iss >> part); ++i) {
@@ -1581,44 +2033,113 @@ static int run_uci(const std::string& model_path, int elo, bool human_pacing, bo
                 }
                 board.set_fen(fen);
                 last4 = {tok::PAD, tok::PAD, tok::PAD, tok::PAD};
+                last12.fill(tok::PAD);
             }
-            pos_history = {board_hash(board)};
+            pos_history = {board.zobrist_hash()};
             std::string tok_s;
             while (iss >> tok_s) {
                 if (tok_s == "moves") {
                     std::string rest;
                     std::getline(iss, rest);
-                    apply_moves_str(rest, board, last4, &pos_history);
+                    apply_moves_str(rest, board, last4, &pos_history, &last12);
                     break;
                 }
             }
         } else if (cmd == "go") {
-            double wtime = 180000.0, btime = 180000.0;
+            join_search();
+            double wtime = 180000.0, btime = 180000.0, winc = 0.0, binc = 0.0;
+            int64_t movetime = 0;
+            bool is_infinite = false, is_ponder = false;
             std::string k;
             while (iss >> k) {
                 if (k == "wtime") iss >> wtime;
                 else if (k == "btime") iss >> btime;
+                else if (k == "winc") iss >> winc;
+                else if (k == "binc") iss >> binc;
+                else if (k == "movetime") iss >> movetime;
+                else if (k == "infinite") is_infinite = true;
+                else if (k == "ponder") is_ponder = true;
             }
-            double my_ms = board.white_to_move ? wtime : btime;
-            SearchResult res = infer_position(model, board, last4, elo, my_ms / 1000.0, 180.0, enable_search, pos_history);
-            if (human_pacing) maybe_human_pace(res.t_tok, my_ms, res.elapsed_ms);
-            if (res.pv.empty()) {
-                std::cout << "bestmove 0000\n" << std::flush;
+            stop_flag.store(false, std::memory_order_relaxed);
+            ChessBoard snap_b = board;
+            auto snap_l4 = last4;
+            auto snap_l12 = last12;
+            auto snap_hist = pos_history;
+            int rep_cnt = std::min(2, std::max(0, static_cast<int>(std::count(snap_hist.begin(), snap_hist.end(), snap_b.zobrist_hash())) - 1));
+            double my_ms = snap_b.white_to_move ? wtime : btime;
+            int64_t max_ms = 0;
+            if (movetime > 0) max_ms = movetime;
+            else if (is_infinite || is_ponder) max_ms = 0;
+            else max_ms = 0; // bounded by complexity budget inside search
+
+            if (is_ponder && ponder_enabled) {
+                // Opponent-root multi-branch ponder: sweep 100% tactical replies via qsearch into ZobristTT, then warm neural priors.
+                search_thr = std::thread([&, snap_b, snap_l4, snap_l12, snap_hist, elo, rep_cnt]() {
+                    auto opp_legal = snap_b.generate_legal();
+                    std::vector<std::pair<int, Move>> tact;
+                    for (const auto& om : opp_legal) {
+                        ChessBoard nb = snap_b;
+                        nb.make_move(om);
+                        if ((om.flags & 3) || om.promo || nb.in_check(nb.white_to_move)) {
+                            tact.push_back({snap_b.mvv_lva_score(om), om});
+                        }
+                    }
+                    std::sort(tact.begin(), tact.end(), [](const auto& a, const auto& c) { return a.first > c.first; });
+                    for (const auto& [sc, om] : tact) {
+                        (void)sc;
+                        if (stop_flag.load(std::memory_order_relaxed)) return;
+                        ChessBoard nb = snap_b;
+                        nb.make_move(om);
+                        ChessBoard qb = nb;
+                        float val = std::max(-0.85f, std::min(0.85f, 0.85f * std::tanh(qsearch_material(qb, 3, -1e9f, 1e9f) / 6.0f)));
+                        tt.store(nb.zobrist_hash(), tok::EOS, val, 1, 2, {});
+                    }
+                    std::vector<Move> order;
+                    for (const auto& tp : tact) order.push_back(tp.second);
+                    for (const auto& om : opp_legal) if (!((om.flags & 3) || om.promo)) order.push_back(om);
+                    for (const auto& om : order) {
+                        if (stop_flag.load(std::memory_order_relaxed)) return;
+                        ChessBoard nb = snap_b;
+                        nb.make_move(om);
+                        uint16_t mt = tok::move_vocab().encode(om.to_uci());
+                        std::array<uint16_t, 4> nl4 = {snap_l4[1], snap_l4[2], snap_l4[3], mt};
+                        auto nl12 = snap_l12;
+                        for (int i = 0; i < tok::LAST12_LEN_V5 - 1; ++i) nl12[i] = nl12[i + 1];
+                        nl12[tok::LAST12_LEN_V5 - 1] = mt;
+                        evaluate_node_fast(model, nb, nl4, elo, 180.0, 180.0, 6, 1, &tt, &nl12, rep_cnt);
+                    }
+                });
             } else {
-                std::cout << "info string " << res.thinking_str << "\n"
-                          << "info depth " << res.loops_used
-                          << " nodes " << res.nodes_used
-                          << " time " << static_cast<int>(res.elapsed_ms)
-                          << " pv";
-                for (const auto& m : res.pv) std::cout << " " << m;
-                std::cout << "\nbestmove " << res.pv[0];
-                if (res.pv.size() >= 2) std::cout << " ponder " << res.pv[1];
-                std::cout << "\n" << std::flush;
+                search_thr = std::thread([&, snap_b, snap_l4, snap_l12, snap_hist, elo, rep_cnt, my_ms, max_ms, is_infinite]() {
+                    SearchResult res = infer_position(model, snap_b, snap_l4, elo, my_ms / 1000.0, 180.0,
+                                                      enable_search, snap_hist, is_infinite ? 120 : 0,
+                                                      &tt, &snap_l12, rep_cnt, &stop_flag, max_ms, emit);
+                    if (human_pacing && !is_infinite && max_ms == 0) maybe_human_pace(res.t_tok, my_ms, res.elapsed_ms);
+                    if (res.pv.empty()) {
+                        emit("bestmove 0000");
+                    } else {
+                        std::ostringstream out;
+                        out << "info string " << res.thinking_str << "\n"
+                            << "info depth " << res.loops_used
+                            << " nodes " << res.nodes_used
+                            << " time " << static_cast<int>(res.elapsed_ms)
+                            << " hashhits " << tt.hits
+                            << " pv";
+                        for (const auto& m : res.pv) out << " " << m;
+                        out << "\nbestmove " << res.pv[0];
+                        if (res.pv.size() >= 2) out << " ponder " << res.pv[1];
+                        emit(out.str());
+                    }
+                });
+                // Wait synchronously unless infinite/ponder so sequential UCI callers see deterministic bestmove.
+                if (!is_infinite && search_thr.joinable()) search_thr.join();
             }
         } else if (cmd == "quit") {
+            join_search();
             break;
         }
     }
+    join_search();
     return 0;
 }
 
@@ -1673,7 +2194,10 @@ static int run_match_ab(const std::string& model_path, int n_games, int elo,
     if (fixed_nodes > 0) std::cout << ", fixed_nodes=" << fixed_nodes;
     std::cout << ", max " << max_plies << " plies) ===\n" << std::flush;
 
+    ZobristTT tt_a(64), tt_b(64);
     for (int g = 0; g < n_games; ++g) {
+        tt_a.clear();
+        tt_b.clear();
         int pair_idx = g / 2;
         const EcoOpening& eco = kEco[pair_idx % 10];
         if (pair_idx != cached_pair) {
@@ -1695,13 +2219,18 @@ static int run_match_ab(const std::string& model_path, int n_games, int elo,
         bool search_is_white = (g % 2 == 0);
         ChessBoard b = ChessBoard::startpos();
         std::array<uint16_t, 4> last4 = {tok::PAD, tok::PAD, tok::PAD, tok::PAD};
+        std::array<uint16_t, tok::LAST12_LEN_V5> last12;
+        last12.fill(tok::PAD);
         std::vector<uint64_t> pos_history = {board_hash(b)};
         std::vector<std::string> trace;
         for (const auto& omv : pair_opening) {
             trace.push_back(omv.to_uci() + "[O]");
             b.make_move(omv);
             pos_history.push_back(board_hash(b));
-            last4 = {last4[1], last4[2], last4[3], tok::move_vocab().encode(omv.to_uci())};
+            uint16_t omt = tok::move_vocab().encode(omv.to_uci());
+            last4 = {last4[1], last4[2], last4[3], omt};
+            for (int k = 0; k < tok::LAST12_LEN_V5 - 1; ++k) last12[k] = last12[k + 1];
+            last12[tok::LAST12_LEN_V5 - 1] = omt;
         }
         int result = 0; // +1 search win, 0 draw, -1 search loss
         std::string term = "LIMIT";
@@ -1723,11 +2252,15 @@ static int run_match_ab(const std::string& model_path, int n_games, int elo,
 
             bool use_search = (b.white_to_move == search_is_white);
             bool side_search = h2h ? h2h_search : use_search;
+            uint64_t cur_h = board_hash(b);
+            int rep_cnt = std::min(2, std::max(0, static_cast<int>(std::count(pos_history.begin(), pos_history.end(), cur_h)) - 1));
             SearchResult res = infer_position(use_search ? model : (h2h ? opp_model : model),
                                               b, last4, elo, 180.0, 180.0,
                                               side_search,
                                               side_search ? pos_history : std::vector<uint64_t>{},
-                                              side_search ? fixed_nodes : 0);
+                                              side_search ? fixed_nodes : 0,
+                                              side_search ? (use_search ? &tt_a : &tt_b) : nullptr,
+                                              &last12, rep_cnt);
             Move chosen = res.ranked_moves[0].move;
             if (use_search) {
                 search_ms += res.elapsed_ms;
@@ -1753,7 +2286,10 @@ static int run_match_ab(const std::string& model_path, int n_games, int elo,
             b.make_move(chosen);
             uint64_t nh = board_hash(b);
             pos_history.push_back(nh);
-            last4 = {last4[1], last4[2], last4[3], tok::move_vocab().encode(chosen.to_uci())};
+            uint16_t cmt = tok::move_vocab().encode(chosen.to_uci());
+            last4 = {last4[1], last4[2], last4[3], cmt};
+            for (int k = 0; k < tok::LAST12_LEN_V5 - 1; ++k) last12[k] = last12[k + 1];
+            last12[tok::LAST12_LEN_V5 - 1] = cmt;
             if (std::count(pos_history.begin(), pos_history.end(), nh) >= 3) {
                 term = "3-FOLD";
                 break;
@@ -2099,18 +2635,63 @@ int main(int argc, char** argv) {
         std::string model_path = (argc >= 3) ? argv[2] : "best_chess_v4.bl15";
         return run_tactics_check(model_path);
     }
+    if (mode == "--kv-check") {
+        std::string model_path = (argc >= 3) ? argv[2] : "best_chess_gen4_1bit.bl18";
+        BitLoopModel m;
+        if (!m.load_bl15(model_path, 4)) { std::cerr << "Failed to load: " << model_path << "\n"; return 1; }
+        ChessBoard b = ChessBoard::startpos();
+        std::vector<int32_t> pfx;
+        if (m.is_gen5) {
+            uint16_t in95[tok::IN_LEN_V5];
+            std::array<uint16_t, tok::LAST12_LEN_V5> l12; l12.fill(tok::PAD);
+            b.encode_input_v5(tok::ELO_BASE + 6, tok::CLK_OK, 0, l12, in95);
+            pfx.assign(in95, in95 + tok::IN_LEN_V5);
+        } else {
+            uint16_t in78[tok::IN_LEN];
+            std::array<uint16_t, 4> l4 = {tok::PAD, tok::PAD, tok::PAD, tok::PAD};
+            b.encode_input(tok::ELO_BASE + 6, tok::CLK_OK, l4, in78);
+            pfx.assign(in78, in78 + tok::IN_LEN);
+        }
+        uint8_t feat64[64];
+        b.compute_sq_feat_and_safety(feat64, nullptr);
+        std::vector<int32_t> tail = {tok::SYM_D, tok::move_vocab().encode("e2e4"), tok::SYM_R, tok::move_vocab().encode("e7e5")};
+        int32_t loops = std::min(2, m.cfg.max_loops);
+        std::vector<float> h1, h2;
+        std::vector<std::vector<float>> mtp;
+        m.reset_states();
+        m.forward_tokens(pfx, 0, loops, false, h1, mtp, feat64);
+        auto snap = m.snapshot_prefix(static_cast<int32_t>(pfx.size()), loops);
+        m.forward_tokens(tail, static_cast<int32_t>(pfx.size()), loops, false, h1, mtp);
+        m.restore_prefix(snap);
+        m.forward_tokens(tail, static_cast<int32_t>(pfx.size()), loops, false, h2, mtp);
+        float max_err = 0.0f;
+        for (size_t i = 0; i < h1.size(); ++i) max_err = std::max(max_err, std::fabs(h1[i] - h2[i]));
+        // Zobrist TT round-trip check
+        ZobristTT tt(1);
+        MoveProb mp; mp.tok_id = tok::move_vocab().encode("e2e4"); mp.prob = 0.75f;
+        tt.store(b.zobrist_hash(), mp.tok_id, 0.25f, 10, 3, {mp});
+        auto* e = tt.probe(b.zobrist_hash());
+        bool tt_ok = (e && e->best_tok == mp.tok_id && std::fabs(e->value - 0.25f) < 1e-6f && e->visits == 10);
+        bool ok = (max_err < 1e-5f) && tt_ok;
+        std::cout << "KV-cache snapshot reuse max_err=" << std::scientific << max_err
+                  << " | ZobristTT=" << (tt_ok ? "PASS" : "FAIL")
+                  << " -> " << (ok ? "PASS" : "FAIL") << "\n";
+        return ok ? 0 : 1;
+    }
     if (mode == "--uci" && argc >= 3) {
         std::string model_path = argv[2];
         int elo = 2500;
+        size_t hash_mb = 128;
         bool human_pacing = false, enable_search = true;
         for (int i = 3; i < argc; ++i) {
             std::string a = argv[i];
             if (a == "--elo" && i + 1 < argc) elo = std::atoi(argv[++i]);
+            else if (a == "--hash" && i + 1 < argc) hash_mb = static_cast<size_t>(std::max(1, std::atoi(argv[++i])));
             else if (a == "--human-pacing") human_pacing = true;
             else if (a == "--search") enable_search = true;
             else if (a == "--no-search") enable_search = false;
         }
-        return run_uci(model_path, elo, human_pacing, enable_search);
+        return run_uci(model_path, elo, human_pacing, enable_search, hash_mb);
     }
     if (mode == "--match-ab" && argc >= 3) {
         int n_games = std::max(1, std::atoi(argv[2]));
