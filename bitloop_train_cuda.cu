@@ -1882,6 +1882,20 @@ static inline float token_loss_weight(int32_t tgt, int32_t move_tgt_idx, int32_t
     if (tgt == tok::CAND1_TGT_IDX || tgt == move_tgt_idx) return 0.5f;
     return 1.0f;
 }
+static inline float tac_cls_weight_mult(int32_t tgt, uint16_t tok_id, int32_t seq_len, bool enabled) {
+    if (!enabled || seq_len != tok::SEQ_LEN_V3) return 1.0f;
+    if (tgt == tok::TAC_TYPE_IDX_V3 && tok_id >= tok::TAC_BASE && tok_id <= tok::TAC_CHECK) {
+        // Order matches bl_lang.hpp: NONE, HANG, PIN, SKEWER, FORK, CHECK
+        static constexpr float kTacW[6] = {0.4f, 1.2f, 2.5f, 8.0f, 6.0f, 1.8f};
+        return kTacW[tok_id - tok::TAC_BASE];
+    }
+    if (tgt == tok::TRADE_IDX_V3 && tok_id >= tok::TRD_BASE && tok_id <= tok::TRD_DEFEND) {
+        // Order matches bl_lang.hpp: QUIET, TAKE_FREE, GOOD, EQ, BAD, EVADE, DEFEND
+        static constexpr float kTrdW[7] = {0.4f, 2.0f, 2.5f, 2.0f, 5.0f, 1.2f, 2.5f};
+        return kTrdW[tok_id - tok::TRD_BASE];
+    }
+    return 1.0f;
+}
 static inline bool is_move_target_idx(int32_t tgt, int32_t move_tgt_idx, int32_t seq_len) {
     if (seq_len == tok::SEQ_LEN_V3) {
         return tgt == tok::CAND1_V3 || tgt == tok::CAND2_V3 ||
@@ -2097,7 +2111,8 @@ static float forward_backward_batch_gpu(cublasHandle_t cublas, DevModel& model, 
                                         int32_t seq_len, int32_t out_start, int32_t out_end,
                                         int32_t pv_pos, int32_t move_tgt_idx,
                                         bool use_ste, float label_smooth, int32_t bidir_prefix,
-                                        bool use_fp16 = false, StepProf* prof = nullptr) {
+                                        bool use_fp16 = false, StepProf* prof = nullptr,
+                                        bool use_tac_cls_weight = false) {
     const int32_t B = static_cast<int32_t>(tok_ptrs.size());
     const auto& cfg = model.cfg;
     const int32_t T = ws.T, Ta = ws.Ta, Tb = ws.Tb, Ra = ws.Ra, max_Rb = ws.max_Rb;
@@ -2135,6 +2150,8 @@ static float forward_backward_batch_gpu(cublasHandle_t cublas, DevModel& model, 
             int32_t t = tgt - 1;
             if (t < 0 || t >= T || toks[tgt] == tok::PAD) continue;
             float base_w = known_chess_seq ? token_loss_weight(tgt, move_tgt_idx, seq_len) : ((tgt == move_tgt_idx) ? 2.0f : 1.0f);
+            // Keep inv_w based on unboosted weights so rare TAC/TRD classes don't dilute <PV> m1 gradient.
+            base_w *= tac_cls_weight_mult(tgt, toks[tgt], seq_len, use_tac_cls_weight);
             float wt = base_w * inv_w * sample_weights[b];
             float ls = (known_chess_seq && is_move_target_idx(tgt, move_tgt_idx, seq_len)) ? label_smooth : (!known_chess_seq ? label_smooth : 0.0f);
             bool in_legal = false;
@@ -2731,7 +2748,7 @@ static EvalMetrics run_eval_gpu(cublasHandle_t cublas, DevModel& m, DevScratch& 
 // ============================================================================
 // 6. GPU Finite-Difference Gradient Check (18/18 Parity with bitloop_train.cpp)
 // ============================================================================
-static int run_grad_check_cuda(cublasHandle_t cublas, float label_smooth, float tactical_boost) {
+static int run_grad_check_cuda(cublasHandle_t cublas, float label_smooth, float tactical_boost, bool use_tac_cls_weight) {
     ModelConfig cfg;
     cfg.vocab_size = 32; cfg.d_model = 16; cfg.d_ff = 32; cfg.n_heads = 2; cfg.n_kv_heads = 1;
     cfg.window_size = 8; cfg.prelude_layers = 1; cfg.core_layers = 2; cfg.coda_layers = 1;
@@ -2792,6 +2809,78 @@ static int run_grad_check_cuda(cublasHandle_t cublas, float label_smooth, float 
         std::cout << "  cuda grad-check " << std::left << std::setw(18) << name
                   << " max_rel_err=" << std::scientific << max_rel << " -> " << (ok ? "PASS" : "FAIL") << "\n";
     }
+    // Verify class-weighted loss multiplier table & GPU gradient scaling on exact SEQ_LEN_V3 TAC/TRD positions.
+    {
+        bool cw_ok =
+            std::fabs(tac_cls_weight_mult(tok::TAC_TYPE_IDX_V3, tok::TAC_NONE, tok::SEQ_LEN_V3, true) - 0.4f) < 1e-6f &&
+            std::fabs(tac_cls_weight_mult(tok::TAC_TYPE_IDX_V3, tok::TAC_HANG, tok::SEQ_LEN_V3, true) - 1.2f) < 1e-6f &&
+            std::fabs(tac_cls_weight_mult(tok::TAC_TYPE_IDX_V3, tok::TAC_CHECK, tok::SEQ_LEN_V3, true) - 1.8f) < 1e-6f &&
+            std::fabs(tac_cls_weight_mult(tok::TAC_TYPE_IDX_V3, tok::TAC_PIN, tok::SEQ_LEN_V3, true) - 2.5f) < 1e-6f &&
+            std::fabs(tac_cls_weight_mult(tok::TAC_TYPE_IDX_V3, tok::TAC_FORK, tok::SEQ_LEN_V3, true) - 6.0f) < 1e-6f &&
+            std::fabs(tac_cls_weight_mult(tok::TAC_TYPE_IDX_V3, tok::TAC_SKEWER, tok::SEQ_LEN_V3, true) - 8.0f) < 1e-6f &&
+            std::fabs(tac_cls_weight_mult(tok::TRADE_IDX_V3, tok::TRD_QUIET, tok::SEQ_LEN_V3, true) - 0.4f) < 1e-6f &&
+            std::fabs(tac_cls_weight_mult(tok::TRADE_IDX_V3, tok::TRD_EVADE, tok::SEQ_LEN_V3, true) - 1.2f) < 1e-6f &&
+            std::fabs(tac_cls_weight_mult(tok::TRADE_IDX_V3, tok::TRD_TAKE_FREE, tok::SEQ_LEN_V3, true) - 2.0f) < 1e-6f &&
+            std::fabs(tac_cls_weight_mult(tok::TRADE_IDX_V3, tok::TRD_GOOD, tok::SEQ_LEN_V3, true) - 2.5f) < 1e-6f &&
+            std::fabs(tac_cls_weight_mult(tok::TRADE_IDX_V3, tok::TRD_EQ, tok::SEQ_LEN_V3, true) - 2.0f) < 1e-6f &&
+            std::fabs(tac_cls_weight_mult(tok::TRADE_IDX_V3, tok::TRD_DEFEND, tok::SEQ_LEN_V3, true) - 2.5f) < 1e-6f &&
+            std::fabs(tac_cls_weight_mult(tok::TRADE_IDX_V3, tok::TRD_BAD, tok::SEQ_LEN_V3, true) - 5.0f) < 1e-6f;
+        ModelConfig v3c;
+        v3c.vocab_size = 224; v3c.d_model = 16; v3c.d_ff = 32; v3c.n_heads = 2; v3c.n_kv_heads = 1;
+        v3c.window_size = 128; v3c.prelude_layers = 1; v3c.core_layers = 2; v3c.coda_layers = 1;
+        v3c.gqa_every = 2; v3c.mtp_heads = 3; v3c.max_loops = 2;
+        DevModel vm; vm.init(v3c, 19, true);
+        DevScratch vws; vws.alloc(v3c, 1, tok::SEQ_LEN_V3, tok::PHASE_SPLIT, tok::R_PREFILL, v3c.max_loops, false);
+        uint16_t vseq[tok::SEQ_LEN_V3];
+        for (int i = 0; i < tok::SEQ_LEN_V3; ++i) vseq[i] = static_cast<uint16_t>((i < 64) ? 16 : (i == 64 ? 29 : 140));
+        vseq[tok::R_TGT_IDX_V3] = tok::R2;
+        vseq[tok::TAC_TYPE_IDX_V3] = tok::TAC_SKEWER; // 8.0x
+        vseq[tok::TRADE_IDX_V3] = tok::TRD_BAD;       // 5.0x
+        vseq[tok::EOS_V3] = tok::EOS;
+        vseq[98] = tok::PAD; vseq[99] = tok::PAD;
+        const std::vector<uint16_t> empty_l;
+        auto v_eval = [&]() -> float {
+            vm.zero_grads();
+            vm.refresh_ste(false);
+            return forward_backward_batch_gpu(cublas, vm, vws, {vseq}, {0}, {tactical_boost}, {empty_l}, {2},
+                                              tok::SEQ_LEN_V3, tok::IN_LEN, tok::OUT_END_V3, tok::PV_POS_V3,
+                                              tok::MOVE_TGT_V3, false, label_smooth, tok::BIDIR_PREFIX,
+                                              false, nullptr, use_tac_cls_weight);
+        };
+        v_eval();
+        std::vector<float> vg(vm.embed.n);
+        CUDA_CHECK(cudaMemcpy(vg.data(), vm.embed.g, vm.embed.n * sizeof(float), cudaMemcpyDeviceToHost));
+        size_t idxs[2] = {size_t(tok::TAC_SKEWER) * 16 + 3, size_t(tok::TRD_BAD) * 16 + 7};
+        float max_cw_rel = 0.0f;
+        for (size_t idx : idxs) {
+            float orig = 0.0f, vp = 0.0f, vmw = 0.0f;
+            const float eps = 2e-3f;
+            CUDA_CHECK(cudaMemcpy(&orig, vm.embed.w + idx, sizeof(float), cudaMemcpyDeviceToHost));
+            vp = orig + eps; CUDA_CHECK(cudaMemcpy(vm.embed.w + idx, &vp, sizeof(float), cudaMemcpyHostToDevice));
+            float lp = v_eval();
+            vmw = orig - eps; CUDA_CHECK(cudaMemcpy(vm.embed.w + idx, &vmw, sizeof(float), cudaMemcpyHostToDevice));
+            float lm = v_eval();
+            CUDA_CHECK(cudaMemcpy(vm.embed.w + idx, &orig, sizeof(float), cudaMemcpyHostToDevice));
+            float ana = vg[idx], num = (lp - lm) / (2.0f * eps);
+            float abs_err = std::fabs(ana - num), scale = std::max(std::fabs(ana), std::fabs(num));
+            max_cw_rel = std::max(max_cw_rel, abs_err / std::max(1e-3f, scale));
+            if (abs_err > 1e-4f + 5e-3f * scale) cw_ok = false;
+        }
+        float l_on = forward_backward_batch_gpu(cublas, vm, vws, {vseq}, {0}, {1.0f}, {empty_l}, {2},
+                                                tok::SEQ_LEN_V3, tok::IN_LEN, tok::OUT_END_V3, tok::PV_POS_V3,
+                                                tok::MOVE_TGT_V3, false, 0.0f, tok::BIDIR_PREFIX, false, nullptr, true);
+        float l_off = forward_backward_batch_gpu(cublas, vm, vws, {vseq}, {0}, {1.0f}, {empty_l}, {2},
+                                                 tok::SEQ_LEN_V3, tok::IN_LEN, tok::OUT_END_V3, tok::PV_POS_V3,
+                                                 tok::MOVE_TGT_V3, false, 0.0f, tok::BIDIR_PREFIX, false, nullptr, false);
+        if (!(l_on > l_off * 1.15f)) cw_ok = false;
+        if (!cw_ok) all_ok = false;
+        worst_rel = std::max(worst_rel, max_cw_rel);
+        std::cout << "  cuda tac_cls_weight(" << (use_tac_cls_weight ? "on" : "off")
+                  << ") max_rel_err=" << std::scientific << max_cw_rel
+                  << " l_on=" << std::fixed << l_on << " l_off=" << l_off
+                  << " -> " << (cw_ok ? "PASS" : "FAIL") << "\n";
+        vws.free_all(); vm.free_all();
+    }
     // Verify 1-bit XNOR-Net per-row absmean STE kernel matches BitLinear::pack_from_fp32_1bit bit-for-bit.
     {
         auto& lp = model.core[1].w_q;
@@ -2835,15 +2924,18 @@ int main(int argc, char** argv) {
     CUBLAS_CHECK(cublasSetMathMode(cublas, CUBLAS_DEFAULT_MATH));
 
     bool do_grad_check = false;
+    bool use_tac_cls_weight = true;
     float label_smooth = 0.0f, tactical_boost = 1.0f;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--grad-check") do_grad_check = true;
+        else if (a == "--tac-cls-weight") use_tac_cls_weight = true;
+        else if (a == "--no-tac-cls-weight") use_tac_cls_weight = false;
         else if (a == "--label-smooth" && i + 1 < argc) label_smooth = std::max(0.0f, std::min(0.5f, std::strtof(argv[++i], nullptr)));
         else if (a == "--tactical-boost" && i + 1 < argc) tactical_boost = std::max(0.1f, std::strtof(argv[++i], nullptr));
     }
     if (do_grad_check) {
-        int rc = run_grad_check_cuda(cublas, label_smooth, tactical_boost);
+        int rc = run_grad_check_cuda(cublas, label_smooth, tactical_boost, use_tac_cls_weight);
         cublasDestroy(cublas);
         return rc;
     }
@@ -2853,8 +2945,9 @@ int main(int argc, char** argv) {
                   << "                            [--best-out best.bl18] [--ckpt ckpt.bl15t] [--epochs E | --steps N]\n"
                   << "                            [--batch B] [--lr F] [--min-lr F] [--warmup W] [--ema D]\n"
                   << "                            [--cand-drop P] [--label-smooth S] [--tactical-boost T]\n"
+                  << "                            [--tac-cls-weight|--no-tac-cls-weight]\n"
                   << "                            [--eval-every N] [--eval-samples M] [--ar-samples A] [--fp16] [--seed S]\n"
-                  << "       ./bitloop_train_cuda --grad-check [--label-smooth S] [--tactical-boost T]\n";
+                  << "       ./bitloop_train_cuda --grad-check [--label-smooth S] [--tactical-boost T] [--tac-cls-weight|--no-tac-cls-weight]\n";
         cublasDestroy(cublas);
         return 1;
     }
@@ -2920,6 +3013,7 @@ int main(int argc, char** argv) {
               << ", fp16=" << (use_fp16 ? "on" : "off")
               << ", warmup=" << warmup << ", ema=" << ema_decay << ", lr=" << lr << "->" << min_lr_arg
               << ", cand_drop=" << cand_drop << ", ls=" << label_smooth << ", tac_boost=" << tactical_boost
+              << ", tac_cls_w=" << (use_tac_cls_weight ? "on" : "off")
               << ") | train=" << train_samples.size() << " val=" << val_samples.size()
               << " | params=" << total_params << "\n" << std::flush;
 
@@ -2999,7 +3093,7 @@ int main(int argc, char** argv) {
         float loss_sum = forward_backward_batch_gpu(cublas, model, ws, cur_b.tok_ptrs, cur_b.drops, cur_b.sws, cur_b.llegals, cur_b.rths,
                                                     tok::SEQ_LEN_V3, tok::IN_LEN, tok::OUT_END_V3, tok::PV_POS_V3,
                                                     tok::MOVE_TGT_V3, true, label_smooth, tok::BIDIR_PREFIX,
-                                                    use_fp16, prof.active ? &prof : nullptr);
+                                                    use_fp16, prof.active ? &prof : nullptr, use_tac_cls_weight);
         float batch_loss = loss_sum / static_cast<float>(batch);
         uint64_t step_cursor = cur_b.cursor_after;
 

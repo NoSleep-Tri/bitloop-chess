@@ -261,6 +261,7 @@ static ParsedGame parse_game(const PgnHeaders& hdr, const std::string& movetext,
         for (const auto& lm : legal) {
             uint16_t lt = tok::move_vocab().encode(lm.to_uci());
             if (lt == m_tok || lt == tok::UNK) continue;
+            if (lm.from == mv.from && lm.to == mv.to) continue; // skip underpromotions of the same move
             int sc = board.static_eval_move_1ply(lm);
             if (sc > best_alt_score) {
                 best_alt_score = sc;
