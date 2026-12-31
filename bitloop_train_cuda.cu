@@ -3875,21 +3875,33 @@ static int run_rl_loop(cublasHandle_t cublas, const RlConfig& rc) {
     std::mt19937 rng(rc.seed);
     std::uniform_real_distribution<float> uf(0.0f, 1.0f);
 
-    // Host snapshot of current champion (used for Arena & initial BL19 export).
+    // Keep champion resident on VRAM as a second DevModel to eliminate Arena weight swaps (~86 MB/call).
+    DevModel best_model;
+    best_model.init(model.cfg, rc.seed + 1, true);
     std::vector<std::vector<float>> best_snap = model.snapshot_weights_host(use_ema);
     if (had_prior_best) model.save_bl19(rc.best_out, use_ema);
     std::vector<std::vector<float>> cand_snap;
-    std::vector<float> h_buf, h_vw, h_vb, h_emb;
-    auto sync_host_heads = [&]() {
-        h_vw.resize(model.val_w.n);
-        h_vb.resize(model.val_b.n);
-        h_emb.resize(model.embed.n);
-        CUDA_CHECK(cudaMemcpy(h_vw.data(), model.val_w.w, h_vw.size() * sizeof(float), cudaMemcpyDeviceToHost));
-        CUDA_CHECK(cudaMemcpy(h_vb.data(), model.val_b.w, h_vb.size() * sizeof(float), cudaMemcpyDeviceToHost));
-        CUDA_CHECK(cudaMemcpy(h_emb.data(), model.embed.w, h_emb.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    std::vector<float> h_buf, h_emb;
+    std::vector<float> h_best_vw, h_best_vb, h_best_emb;
+    std::vector<float> h_cand_vw, h_cand_vb, h_cand_emb;
+    h_emb.resize(model.embed.n);
+    auto sync_host_heads = [&](const DevModel& dm, std::vector<float>& vw, std::vector<float>& vb, std::vector<float>& em) {
+        vw.resize(dm.val_w.n);
+        vb.resize(dm.val_b.n);
+        em.resize(dm.embed.n);
+        CUDA_CHECK(cudaMemcpy(vw.data(), dm.val_w.w, vw.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(vb.data(), dm.val_b.w, vb.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(em.data(), dm.embed.w, em.size() * sizeof(float), cudaMemcpyDeviceToHost));
     };
+    best_model.load_snapshot_to_dev_w(best_snap);
+    best_model.refresh_ste(true, rc.use_fp16);
+    sync_host_heads(best_model, h_best_vw, h_best_vb, h_best_emb);
 
-    auto gpu_eval_active = [&](const std::vector<const uint16_t*>& in95_ptrs,
+    auto gpu_eval_active = [&](DevModel& dm,
+                               const std::vector<float>& vw,
+                               const std::vector<float>& vb,
+                               const std::vector<float>& em,
+                               const std::vector<const uint16_t*>& in95_ptrs,
                                const std::vector<const uint8_t*>& feat_ptrs,
                                const std::vector<std::vector<uint16_t>>& legal_lists,
                                std::vector<std::vector<float>>& out_logits,
@@ -3914,16 +3926,16 @@ static int run_rl_loop(cublasHandle_t cublas, const RlConfig& rc) {
                 fptrs[b] = feat_ptrs[base + b];
             }
             for (int32_t b = bs; b < bs_pad; ++b) { ptrs[b] = ptrs[0]; fptrs[b] = fptrs[0]; }
-            cpu_eval::forward_hidden_batch_gpu(cublas, model, ws, ptrs.data(), fptrs.data(), rths.data(), bs_pad, tok::D1_TGT_V5, h_buf, rc.use_fp16, true);
+            cpu_eval::forward_hidden_batch_gpu(cublas, dm, ws, ptrs.data(), fptrs.data(), rths.data(), bs_pad, tok::D1_TGT_V5, h_buf, rc.use_fp16, true);
             for (int32_t b = 0; b < bs; ++b) {
                 const float* hr = h_buf.data() + static_cast<size_t>(b) * D;
                 const auto& ll = legal_lists[base + b];
                 auto& lg = out_logits[base + b];
                 lg.resize(ll.size());
                 for (size_t i = 0; i < ll.size(); ++i) {
-                    lg[i] = cpu_eval::dot_f32(h_emb.data() + static_cast<size_t>(ll[i]) * D, hr, D);
+                    lg[i] = cpu_eval::dot_f32(em.data() + static_cast<size_t>(ll[i]) * D, hr, D);
                 }
-                out_vals[base + b] = std::tanh(cpu_eval::dot_f32(h_vw.data(), hr, D) + h_vb[0]);
+                out_vals[base + b] = std::tanh(cpu_eval::dot_f32(vw.data(), hr, D) + vb[0]);
             }
         }
     };
@@ -3932,19 +3944,14 @@ static int run_rl_loop(cublasHandle_t cublas, const RlConfig& rc) {
     for (int32_t it = start_iter + 1; it <= start_iter + rc.iters; ++it) {
         auto t_it0 = std::chrono::steady_clock::now();
 
-        // 1. Self-play with current champion EMA weights
-        model.load_snapshot_to_dev_w(best_snap);
-        model.refresh_ste(true, rc.use_fp16);
-        sync_host_heads();
+        // 1. Self-play directly on resident best_model (zero host swap)
         RlEvalBatchFn sp_eval = [&](const std::vector<const uint16_t*>& ip, const std::vector<const uint8_t*>& fp,
                                     const std::vector<std::vector<uint16_t>>& ll, std::vector<std::vector<float>>& ol,
-                                    std::vector<float>& ov) { gpu_eval_active(ip, fp, ll, ol, ov); };
+                                    std::vector<float>& ov) { gpu_eval_active(best_model, h_best_vw, h_best_vb, h_best_emb, ip, fp, ll, ol, ov); };
         RlGameStats gs;
         rl_run_batched_games(rc.games_per_iter, rc.envs, rc.sims, rc.max_plies, rc.adjudicate_mat,
                              true, 0.1f, sp_eval, sp_eval, false, rng, &replay, &gs, nullptr, rc.tau_plies);
         double sp_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_it0).count();
-        // Restore live training weights before gradient updates
-        for (auto* p : params) CUDA_CHECK(cudaMemcpy(p->w, p->h_w.data(), p->n * sizeof(float), cudaMemcpyHostToDevice));
 
         // 2. K gradient updates from RingReplayBuffer
         auto t_tr0 = std::chrono::steady_clock::now();
@@ -4107,18 +4114,18 @@ static int run_rl_loop(cublasHandle_t cublas, const RlConfig& rc) {
             sq_see_pct = see_occ ? (100.0 * see_ok / see_occ) : 0.0;
         }
 
-        // 4. Symmetric 20-game Arena: candidate vs best_rl
+        // 4. Symmetric 20-game Arena: dual resident VRAM models (model=cand vs best_model=champ, zero swaps!)
         auto t_ar0 = std::chrono::steady_clock::now();
-        int loaded_side = -1; // 0=cand, 1=best
+        if (replay.size() == 0) model.load_snapshot_to_dev_w(cand_snap);
+        model.refresh_ste(true, rc.use_fp16);
+        sync_host_heads(model, h_cand_vw, h_cand_vb, h_cand_emb);
         auto arena_cand = [&](const std::vector<const uint16_t*>& ip, const std::vector<const uint8_t*>& fp,
                               const std::vector<std::vector<uint16_t>>& ll, std::vector<std::vector<float>>& ol, std::vector<float>& ov) {
-            if (loaded_side != 0) { model.load_snapshot_to_dev_w(cand_snap); model.refresh_ste(true, rc.use_fp16); sync_host_heads(); loaded_side = 0; }
-            gpu_eval_active(ip, fp, ll, ol, ov);
+            gpu_eval_active(model, h_cand_vw, h_cand_vb, h_cand_emb, ip, fp, ll, ol, ov);
         };
         auto arena_best = [&](const std::vector<const uint16_t*>& ip, const std::vector<const uint8_t*>& fp,
                               const std::vector<std::vector<uint16_t>>& ll, std::vector<std::vector<float>>& ol, std::vector<float>& ov) {
-            if (loaded_side != 1) { model.load_snapshot_to_dev_w(best_snap); model.refresh_ste(true, rc.use_fp16); sync_host_heads(); loaded_side = 1; }
-            gpu_eval_active(ip, fp, ll, ol, ov);
+            gpu_eval_active(best_model, h_best_vw, h_best_vb, h_best_emb, ip, fp, ll, ol, ov);
         };
         RlArenaStats as;
         rl_run_batched_games(rc.arena_games, std::min(rc.envs, rc.arena_games), rc.sims, rc.max_plies, rc.adjudicate_mat,
@@ -4128,6 +4135,9 @@ static int run_rl_loop(cublasHandle_t cublas, const RlConfig& rc) {
         bool promoted = (ar_pct >= 55.0) || (!had_prior_best && it == 1);
         if (promoted) {
             best_snap = cand_snap;
+            best_model.load_snapshot_to_dev_w(best_snap);
+            best_model.refresh_ste(true, rc.use_fp16);
+            sync_host_heads(best_model, h_best_vw, h_best_vb, h_best_emb);
             best_arena = static_cast<float>(ar_pct);
             had_prior_best = true;
             model.save_bl19(rc.best_out, use_ema);
@@ -4157,6 +4167,7 @@ static int run_rl_loop(cublasHandle_t cublas, const RlConfig& rc) {
                   << " | promoted=" << (promoted ? "YES" : "NO") << "\n" << std::flush;
     }
     ws.free_all();
+    best_model.free_all();
     model.free_all();
     return 0;
 }

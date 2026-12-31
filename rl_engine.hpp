@@ -126,11 +126,13 @@ inline std::vector<RlMoveCand> rl_select_candidates(const ChessBoard& board,
                                                     const std::vector<Move>& legal,
                                                     const std::vector<uint16_t>& legal_toks,
                                                     const std::vector<float>& probs,
-                                                    int top_k) {
+                                                    int top_k,
+                                                    std::mt19937* tie_rng = nullptr) {
     std::vector<RlMoveCand> ranked;
     ranked.reserve(legal.size());
     for (size_t i = 0; i < legal.size(); ++i) ranked.push_back({legal[i], legal_toks[i], probs[i]});
-    std::sort(ranked.begin(), ranked.end(), [](const RlMoveCand& a, const RlMoveCand& b) { return a.prior > b.prior; });
+    if (tie_rng) std::shuffle(ranked.begin(), ranked.end(), *tie_rng);
+    std::stable_sort(ranked.begin(), ranked.end(), [](const RlMoveCand& a, const RlMoveCand& b) { return a.prior > b.prior; });
 
     std::vector<RlMoveCand> out;
     auto has_tok = [&](uint16_t id) {
@@ -376,6 +378,7 @@ struct RlEnv {
     uint8_t leaf_feat64[64] = {};
     std::vector<Move> leaf_legal;
     std::vector<uint16_t> leaf_toks;
+    std::mt19937 rng{42};
 
     RlEnv() { last12.fill(tok::PAD); }
 
@@ -480,13 +483,18 @@ inline void rl_expand(RlEnv& env, int u_idx, const std::vector<RlMoveCand>& cand
 inline int rl_select_leaf(RlEnv& env) {
     auto& nodes = env.nodes;
     constexpr float kCpuct = 1.25f;
+    std::uniform_real_distribution<float> tie(-1e-5f, 1e-5f);
     int cur = 0;
     while (nodes[cur].expanded && !nodes[cur].terminal && nodes[cur].n_children > 0) {
         int fc = nodes[cur].first_child, nc = nodes[cur].n_children;
         int best_c = -1;
         if (cur == 0) {
+            float best_p = -1e30f;
             for (int c = fc; c < fc + nc; ++c) {
-                if (nodes[c].visits == 0 && (best_c < 0 || nodes[c].prior > nodes[best_c].prior)) best_c = c;
+                if (nodes[c].visits == 0) {
+                    float ps = nodes[c].prior + tie(env.rng);
+                    if (best_c < 0 || ps > best_p) { best_p = ps; best_c = c; }
+                }
             }
         }
         if (best_c < 0) {
@@ -497,12 +505,37 @@ inline int rl_select_leaf(RlEnv& env) {
                 float q = (nodes[c].mate_score != 0.0f) ? nodes[c].mate_score
                           : (nodes[c].val_cnt > 0 ? nodes[c].value_sum / static_cast<float>(nodes[c].val_cnt) : 0.0f);
                 float u = kCpuct * nodes[c].prior * (sqrt_p / static_cast<float>(1 + nodes[c].visits));
-                if (q + u > best_sc) { best_sc = q + u; best_c = c; }
+                float sc = q + u + tie(env.rng);
+                if (sc > best_sc) { best_sc = sc; best_c = c; }
             }
         }
         cur = best_c;
     }
     return cur;
+}
+
+inline std::vector<Move> rl_random_opening(int n_plies, std::mt19937& rng) {
+    ChessBoard b = ChessBoard::startpos();
+    std::vector<Move> out;
+    out.reserve(static_cast<size_t>(std::max(0, n_plies)));
+    for (int p = 0; p < n_plies; ++p) {
+        auto lg = b.generate_legal();
+        if (lg.empty()) break;
+        std::vector<Move> safe;
+        float mat_b = static_cast<float>(b.material_diff_stm());
+        for (const auto& m : lg) {
+            if (m.promo != 0 && m.promo != 5) continue;
+            ChessBoard nb = b;
+            nb.make_move(m);
+            if (-ChessBoard::qsearch_material(nb, 2, -1e9f, 1e9f) >= mat_b - 1.0f) safe.push_back(m);
+        }
+        const auto& pool = safe.empty() ? lg : safe;
+        std::uniform_int_distribution<size_t> ud(0, pool.size() - 1);
+        Move chosen = pool[ud(rng)];
+        out.push_back(chosen);
+        b.make_move(chosen);
+    }
+    return out;
 }
 
 inline const std::vector<std::vector<Move>>& rl_arena_openings() {
@@ -548,16 +581,17 @@ inline void rl_run_batched_games(int n_games, int n_envs, int sims, int max_plie
     (void)tok::move_vocab();
     (void)ChessBoard::startpos().zobrist_hash();
     std::vector<RlEnv> envs(E);
+    for (int e = 0; e < E; ++e) envs[e].rng.seed(rng());
     int next_gid = 0;
     const auto& ops = rl_arena_openings();
-    const std::vector<Move> empty_op;
     auto spawn = [&](RlEnv& env) {
         if (next_gid >= n_games) { env.active = false; return; }
         int gid = next_gid++;
         if (is_arena) {
             env.reset(ops[(gid / 2) % ops.size()], gid, true, (gid % 2) == 0);
         } else {
-            env.reset(empty_op, gid, false, true);
+            std::uniform_int_distribution<int> od(2, 4);
+            env.reset(rl_random_opening(od(rng), rng), gid, false, true);
         }
     };
     for (int e = 0; e < E; ++e) spawn(envs[e]);
@@ -728,7 +762,7 @@ inline void rl_run_batched_games(int n_games, int n_envs, int sims, int max_plie
                 root.visits = 1;
                 env.nodes.push_back(root);
                 float rep_root = (env.board.material_diff_stm() >= 0) ? -0.15f : 0.0f;
-                auto root_cands = rl_select_candidates(env.board, env.legal, env.legal_toks, root_priors[k], 6);
+                auto root_cands = rl_select_candidates(env.board, env.legal, env.legal_toks, root_priors[k], 6, &env.rng);
                 rl_expand(env, 0, root_cands, rep_root);
             }
         });
@@ -791,10 +825,11 @@ inline void rl_run_batched_games(int n_games, int n_envs, int sims, int max_plie
                     env.leaf_queued = false;
                     ChessBoard qb = env.nodes[cur].board;
                     float qm = ChessBoard::qsearch_material(qb, 4, -1e9f, 1e9f);
-                    float v_mix = std::max(-0.90f, std::min(0.90f, 0.50f * l_vals[k] + 0.50f * std::tanh(qm / 6.0f)));
+                    float pos_v = std::tanh(static_cast<float>(qb.positional_eval_cp()) / 400.0f);
+                    float v_mix = std::max(-0.90f, std::min(0.90f, 0.45f * l_vals[k] + 0.40f * std::tanh(qm / 6.0f) + 0.15f * pos_v));
                     std::vector<float> cp = l_logits[k];
                     rl_softmax_inplace(cp, 1.5f);
-                    auto cands = rl_select_candidates(env.nodes[cur].board, env.leaf_legal, env.leaf_toks, cp, 4);
+                    auto cands = rl_select_candidates(env.nodes[cur].board, env.leaf_legal, env.leaf_toks, cp, 4, &env.rng);
                     float rep_root = (env.board.material_diff_stm() >= 0) ? -0.15f : 0.0f;
                     rl_expand(env, cur, cands, rep_root);
                     rl_backprop(env.nodes, cur, v_mix);

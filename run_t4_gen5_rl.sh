@@ -7,7 +7,7 @@ export CUDA_VISIBLE_DEVICES=0
 REPO="NoSleep-Tri/bitloop-chess"
 TAG="data-gen5"
 
-# Self-Play RL: NO .bld / PGN dataset downloaded. Only optional Gen-4 surgery base!
+# Self-Play RL v3: NO .bld / PGN dataset. Defaults to --init-gen5 (chess_master_gen5_1bit.bl15t).
 INIT_ARGS=()
 if [[ -n "${RESUME_CKPT:-}" ]]; then
     if [[ ! -f "$RESUME_CKPT" ]]; then
@@ -17,7 +17,7 @@ if [[ -n "${RESUME_CKPT:-}" ]]; then
     INIT_ARGS+=(--resume "$RESUME_CKPT")
 elif [[ "${FROM_SCRATCH:-0}" == "1" ]]; then
     INIT_ARGS+=(--from-scratch)
-else
+elif [[ "${USE_GEN4:-0}" == "1" ]]; then
     if [[ ! -f "chess_master_gen4_1bit.bl15t" ]]; then
         echo "=== Downloading chess_master_gen4_1bit.bl15t from GitHub Release $TAG ==="
         if ! curl -fSL -o "chess_master_gen4_1bit.bl15t.part" "https://github.com/$REPO/releases/download/$TAG/chess_master_gen4_1bit.bl15t"; then
@@ -33,6 +33,13 @@ else
         fi
     fi
     INIT_ARGS+=(--init-gen4 chess_master_gen4_1bit.bl15t)
+else
+    GEN5_CKPT="${INIT_GEN5_CKPT:-chess_master_gen5_1bit.bl15t}"
+    if [[ ! -f "$GEN5_CKPT" ]]; then
+        echo "ERROR: Gen-5 BLT5 checkpoint not found: $GEN5_CKPT (attach tribu1/bitloop-chess-gen5-t4 or set INIT_GEN5_CKPT/RESUME_CKPT)" >&2
+        exit 1
+    fi
+    INIT_ARGS+=(--init-gen5 "$GEN5_CKPT")
 fi
 
 SM=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -n1 | tr -d '[:space:].' || true)
@@ -65,7 +72,7 @@ echo "=== [3/3] Running Pure Self-Play RL (0 PGN / 0 .bld, 1-bit BL19) ==="
     --lr 1e-4 \
     --min-lr 2e-5 \
     --ema 0.995 \
-    --kl-beta 0.02 \
+    --kl-beta "${KL_BETA:-0.05}" \
     --val-weight 0.50 \
     --feat-drop 0.40 \
     --sq-safety-weight 0.20 \
