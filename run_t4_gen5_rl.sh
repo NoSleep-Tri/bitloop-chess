@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+export PATH="/usr/local/cuda/bin:$PATH"
+export CUDA_VISIBLE_DEVICES=0
+
+REPO="NoSleep-Tri/bitloop-chess"
+TAG="data-gen5"
+
+# Self-Play RL: NO .bld / PGN dataset downloaded. Only optional Gen-4 surgery base!
+INIT_ARGS=()
+if [[ "${FROM_SCRATCH:-0}" == "1" ]]; then
+    INIT_ARGS+=(--from-scratch)
+else
+    if [[ ! -f "chess_master_gen4_1bit.bl15t" ]]; then
+        echo "=== Downloading chess_master_gen4_1bit.bl15t from GitHub Release $TAG ==="
+        if ! curl -fSL -o "chess_master_gen4_1bit.bl15t.part" "https://github.com/$REPO/releases/download/$TAG/chess_master_gen4_1bit.bl15t"; then
+            rm -f "chess_master_gen4_1bit.bl15t.part"
+            if command -v gh >/dev/null 2>&1 && [[ -n "${GH_TOKEN:-}" ]]; then
+                gh release download "$TAG" -R "$REPO" -p "chess_master_gen4_1bit.bl15t"
+            else
+                echo "ERROR: failed to download chess_master_gen4_1bit.bl15t" >&2
+                exit 1
+            fi
+        else
+            mv "chess_master_gen4_1bit.bl15t.part" "chess_master_gen4_1bit.bl15t"
+        fi
+    fi
+    INIT_ARGS+=(--init-gen4 chess_master_gen4_1bit.bl15t)
+fi
+
+SM=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -n1 | tr -d '[:space:].' || true)
+[[ "$SM" =~ ^[0-9]{2,3}$ ]] || SM=75
+ARCH="sm_${SM}"
+
+echo "=== [1/3] Compiling bitloop_train_cuda Gen-5 RL ($ARCH) ==="
+nvcc -O3 -std=c++17 \
+    -arch="$ARCH" \
+    -Xcompiler -Wall,-Wextra \
+    bitloop_train_cuda.cu -lcublas -o bitloop_train_cuda
+
+echo "=== [2/3] Running CUDA grad-check (incl. RL val_head & soft_policy+KL) ==="
+./bitloop_train_cuda --grad-check --label-smooth 0.05
+
+echo "=== [3/3] Running Pure Self-Play RL (0 PGN / 0 .bld, 1-bit BL19) ==="
+./bitloop_train_cuda --rl \
+    "${INIT_ARGS[@]}" \
+    --rl-iters 10 \
+    --rl-envs 64 \
+    --rl-games 128 \
+    --rl-sims 24 \
+    --rl-max-plies 140 \
+    --rl-adjudicate 8 \
+    --rl-updates 100 \
+    --rl-replay 100000 \
+    --rl-arena 20 \
+    --batch 64 \
+    --lr 1e-4 \
+    --min-lr 2e-5 \
+    --ema 0.995 \
+    --kl-beta 0.02 \
+    --val-weight 0.50 \
+    --feat-drop 0.40 \
+    --sq-safety-weight 0.20 \
+    --pair-rank-weight 0.25 \
+    --halt-weight 0.20 \
+    --fp16 \
+    --best-out best_chess_gen5_rl.bl19 \
+    --ckpt chess_master_gen5_rl.bl15t

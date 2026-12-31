@@ -8,6 +8,7 @@
 //   nvcc -O3 -std=c++17 -arch=sm_75 -Xcompiler -Wall,-Wextra bitloop_train_cuda.cu -lcublas -o bitloop_train_cuda
 
 #include "bl_lang.hpp"
+#include "rl_engine.hpp"
 
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
@@ -1347,6 +1348,131 @@ struct PairItem {
     uint16_t bad = 0;
     float wt = 0.0f;
 };
+
+// Training-only Value Head (D -> 1 tanh) for self-play RL outcome z in [-1, 1] (excluded from BL19).
+__global__ void k_value_mse_fwd_bwd(const float* h_final, const float* val_w, const float* val_b,
+                                    const int32_t* h_rows, const float* tgts, const float* wts,
+                                    float* dh_final, float* val_w_g, float* val_b_g,
+                                    float* d_loss, float* d_val_loss,
+                                    int32_t R, int32_t D) {
+    int32_t r = blockIdx.x;
+    if (r >= R) return;
+    __shared__ float s_red[64];
+    const float* h = h_final + static_cast<size_t>(h_rows[r]) * D;
+    float part = 0.0f;
+    for (int32_t d = threadIdx.x; d < D; d += 64) part += val_w[d] * h[d];
+    s_red[threadIdx.x] = part;
+    __syncthreads();
+    for (uint32_t s = 32; s > 0; s >>= 1) {
+        if (threadIdx.x < s) s_red[threadIdx.x] += s_red[threadIdx.x + s];
+        __syncthreads();
+    }
+    float v = tanhf(s_red[0] + val_b[0]);
+    float err = v - tgts[r];
+    float wt = wts[r];
+    float dz = wt * 2.0f * err * (1.0f - v * v);
+    if (threadIdx.x == 0) {
+        float loss = wt * err * err;
+        atomicAdd(val_b_g, dz);
+        atomicAdd(d_loss, loss);
+        if (d_val_loss) atomicAdd(d_val_loss, err * err);
+    }
+    float* dh = dh_final + static_cast<size_t>(h_rows[r]) * D;
+    for (int32_t d = threadIdx.x; d < D; d += 64) {
+        atomicAdd(&dh[d], dz * val_w[d]);
+        atomicAdd(&val_w_g[d], dz * h[d]);
+    }
+}
+
+// Fused legal-move Soft-CE(pi_PUCT) + Anchor KL(kl_beta * KL(p_ref || p)).
+__global__ void k_soft_policy_kl_fwd_bwd(const float* h_final, const float* embed,
+                                         const int32_t* h_rows, const int32_t* sidxs,
+                                         const float* wts, float kl_beta,
+                                         const int32_t* legal_cnts, const uint16_t* legal_ids,
+                                         const float* legal_pi, const float* legal_ref,
+                                         float* dh_final, float* embed_g,
+                                         float* d_loss, float* d_kl_sum,
+                                         int32_t R, int32_t D) {
+    int32_t r = blockIdx.x;
+    if (r >= R) return;
+    int32_t si = sidxs[r];
+    int32_t K = legal_cnts[si];
+    if (K <= 0) return;
+    __shared__ float s_logits[kMaxLegalPerSample];
+    __shared__ float s_probs[kMaxLegalPerSample];
+    __shared__ float s_dz[kMaxLegalPerSample];
+    __shared__ float s_red[64];
+    const uint16_t* lids = legal_ids + static_cast<size_t>(si) * kMaxLegalPerSample;
+    const float* pis = legal_pi + static_cast<size_t>(si) * kMaxLegalPerSample;
+    const float* refs = legal_ref ? (legal_ref + static_cast<size_t>(si) * kMaxLegalPerSample) : nullptr;
+    const float* h = h_final + static_cast<size_t>(h_rows[r]) * D;
+    float wt = wts[r];
+    float kb = refs ? kl_beta : 0.0f;
+
+    float lmax = -1e30f;
+    for (int32_t k = 0; k < K; ++k) {
+        const float* e = embed + static_cast<size_t>(lids[k]) * D;
+        float part = 0.0f;
+        for (int32_t d = threadIdx.x; d < D; d += 64) part += e[d] * h[d];
+        s_red[threadIdx.x] = part;
+        __syncthreads();
+        for (uint32_t s = 32; s > 0; s >>= 1) {
+            if (threadIdx.x < s) s_red[threadIdx.x] += s_red[threadIdx.x + s];
+            __syncthreads();
+        }
+        if (threadIdx.x == 0) {
+            float lg = s_red[0];
+            s_logits[k] = lg;
+            lmax = fmaxf(lmax, lg);
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+        float esum = 0.0f;
+        for (int32_t k = 0; k < K; ++k) {
+            float ex = expf(fmaxf(-60.0f, s_logits[k] - lmax));
+            s_probs[k] = ex;
+            esum += ex;
+        }
+        float inv_e = 1.0f / (esum + 1e-12f);
+        float ce = 0.0f, kl = 0.0f;
+        for (int32_t k = 0; k < K; ++k) {
+            float p = s_probs[k] * inv_e;
+            float pi = pis[k];
+            float rf = refs ? refs[k] : 0.0f;
+            float lp = logf(fmaxf(1e-12f, p));
+            s_probs[k] = p;
+            if (pi > 0.0f) ce += -pi * lp;
+            if (rf > 0.0f) kl += rf * (logf(fmaxf(1e-12f, rf)) - lp);
+            s_dz[k] = wt * ((1.0f + kb) * p - (pi + kb * rf));
+        }
+        atomicAdd(d_loss, wt * (ce + kb * kl));
+        if (d_kl_sum && refs) atomicAdd(d_kl_sum, kl);
+    }
+    __syncthreads();
+
+    float* dh = dh_final + static_cast<size_t>(h_rows[r]) * D;
+    for (int32_t d = threadIdx.x; d < D; d += 64) {
+        float hd = h[d], dh_acc = 0.0f;
+        for (int32_t k = 0; k < K; ++k) {
+            float dzk = s_dz[k];
+            if (dzk == 0.0f) continue;
+            uint16_t id = lids[k];
+            dh_acc += dzk * embed[static_cast<size_t>(id) * D + d];
+            atomicAdd(&embed_g[static_cast<size_t>(id) * D + d], dzk * hd);
+        }
+        atomicAdd(&dh[d], dh_acc);
+    }
+}
+
+struct RlBatchExtra {
+    std::vector<const float*> pi_legal_ptrs;  // [B] dense over legal_lists[b] (len == legal_lists[b].size())
+    std::vector<const float*> ref_legal_ptrs; // [B] optional EMA anchor probs over legal_lists[b]
+    std::vector<float> z_targets;             // [B] game outcome [-1, 1]
+    float policy_wt = 1.0f;
+    float kl_beta = 0.0f;
+    float val_wt = 0.5f;
+};
 static inline int32_t grid_for(int64_t n, int32_t blk = 256) {
     return static_cast<int32_t>((n + blk - 1) / blk);
 }
@@ -1630,19 +1756,19 @@ struct DevScratch {
     __half *fp16_a = nullptr, *fp16_b = nullptr;
     float *h_rows_buf = nullptr, *logits = nullptr, *dlogits = nullptr, *dh_rows_buf = nullptr;
     float *mtp_in = nullptr, *mtp_xe = nullptr, *mtp_out = nullptr, *mtp_d_out = nullptr, *mtp_d_in = nullptr, *d_last_h = nullptr;
-    float *d_loss = nullptr, *d_loss_parts = nullptr; // [0]=ce, [1]=sq, [2]=pair, [3]=halt
+    float *d_loss = nullptr, *d_loss_parts = nullptr; // [0]=ce, [1]=sq, [2]=pair, [3]=halt, [4]=kl_sum, [5]=val_mse_sum
     double *d_gnorm_sq = nullptr;
     uint16_t *d_in_toks = nullptr, *d_legal_ids = nullptr, *d_um_tgts = nullptr, *d_mk_tgts = nullptr, *d_mtp_tgts = nullptr;
     uint8_t *d_sq_tgts = nullptr, *d_sq_feat = nullptr, *d_feat_drop = nullptr;
     uint16_t *d_pr_good = nullptr, *d_pr_bad = nullptr;
-    int32_t *d_r_thinks = nullptr, *d_legal_cnts = nullptr, *d_um_rows = nullptr, *d_mk_rows = nullptr, *d_mk_sidx = nullptr, *d_mtp_rows = nullptr, *d_pr_rows = nullptr, *d_hl_rows = nullptr;
-    float *d_um_wts = nullptr, *d_um_lss = nullptr, *d_mk_wts = nullptr, *d_mk_lss = nullptr, *d_mtp_wts = nullptr, *d_mtp_lss = nullptr, *d_sq_wts = nullptr, *d_pr_wts = nullptr, *d_hl_tgts = nullptr, *d_hl_wts = nullptr;
+    int32_t *d_r_thinks = nullptr, *d_legal_cnts = nullptr, *d_um_rows = nullptr, *d_mk_rows = nullptr, *d_mk_sidx = nullptr, *d_mtp_rows = nullptr, *d_pr_rows = nullptr, *d_hl_rows = nullptr, *d_vl_rows = nullptr;
+    float *d_um_wts = nullptr, *d_um_lss = nullptr, *d_mk_wts = nullptr, *d_mk_lss = nullptr, *d_mtp_wts = nullptr, *d_mtp_lss = nullptr, *d_sq_wts = nullptr, *d_pr_wts = nullptr, *d_hl_tgts = nullptr, *d_hl_wts = nullptr, *d_vl_tgts = nullptr, *d_vl_wts = nullptr, *d_legal_pi = nullptr, *d_legal_ref = nullptr;
     // Pinned host staging buffers eliminate pageable cudaMemcpy stalls each step.
     uint16_t *h_in_toks = nullptr, *h_legal_ids = nullptr, *h_um_tgts = nullptr, *h_mk_tgts = nullptr, *h_mtp_tgts = nullptr;
     uint8_t *h_sq_tgts = nullptr, *h_sq_feat = nullptr, *h_feat_drop = nullptr;
     uint16_t *h_pr_good = nullptr, *h_pr_bad = nullptr;
-    int32_t *h_r_thinks = nullptr, *h_legal_cnts = nullptr, *h_um_rows = nullptr, *h_mk_rows = nullptr, *h_mk_sidx = nullptr, *h_mtp_rows = nullptr, *h_pr_rows = nullptr, *h_hl_rows = nullptr;
-    float *h_um_wts = nullptr, *h_um_lss = nullptr, *h_mk_wts = nullptr, *h_mk_lss = nullptr, *h_mtp_wts = nullptr, *h_mtp_lss = nullptr, *h_sq_wts = nullptr, *h_pr_wts = nullptr, *h_hl_tgts = nullptr, *h_hl_wts = nullptr, *h_loss = nullptr, *h_loss_parts = nullptr;
+    int32_t *h_r_thinks = nullptr, *h_legal_cnts = nullptr, *h_um_rows = nullptr, *h_mk_rows = nullptr, *h_mk_sidx = nullptr, *h_mtp_rows = nullptr, *h_pr_rows = nullptr, *h_hl_rows = nullptr, *h_vl_rows = nullptr;
+    float *h_um_wts = nullptr, *h_um_lss = nullptr, *h_mk_wts = nullptr, *h_mk_lss = nullptr, *h_mtp_wts = nullptr, *h_mtp_lss = nullptr, *h_sq_wts = nullptr, *h_pr_wts = nullptr, *h_hl_tgts = nullptr, *h_hl_wts = nullptr, *h_vl_tgts = nullptr, *h_vl_wts = nullptr, *h_legal_pi = nullptr, *h_legal_ref = nullptr, *h_loss = nullptr, *h_loss_parts = nullptr;
     double *h_gnorm_sq = nullptr;
 
     std::vector<DevBlockCache> pre_c, coda_c;
@@ -1686,7 +1812,7 @@ struct DevScratch {
         mal(&mtp_out, static_cast<size_t>(B) * D); mal(&mtp_d_out, static_cast<size_t>(B) * D);
         mal(&mtp_d_in, static_cast<size_t>(B) * D); mal(&d_last_h, static_cast<size_t>(B) * D);
         mal(&d_loss, 1);
-        mal(&d_loss_parts, 4);
+        mal(&d_loss_parts, 6);
         CUDA_CHECK(cudaMalloc(&d_gnorm_sq, sizeof(double)));
 
         CUDA_CHECK(cudaMalloc(&d_in_toks, BT * sizeof(uint16_t)));
@@ -1720,6 +1846,11 @@ struct DevScratch {
         CUDA_CHECK(cudaMalloc(&d_hl_rows, hl_cap * sizeof(int32_t)));
         CUDA_CHECK(cudaMalloc(&d_hl_tgts, hl_cap * sizeof(float)));
         CUDA_CHECK(cudaMalloc(&d_hl_wts, hl_cap * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_vl_rows, B * sizeof(int32_t)));
+        CUDA_CHECK(cudaMalloc(&d_vl_tgts, B * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_vl_wts, B * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_legal_pi, static_cast<size_t>(B) * kMaxLegalPerSample * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_legal_ref, static_cast<size_t>(B) * kMaxLegalPerSample * sizeof(float)));
 
         CUDA_CHECK(cudaMallocHost(&h_in_toks, BT * sizeof(uint16_t)));
         CUDA_CHECK(cudaMallocHost(&h_legal_ids, static_cast<size_t>(B) * kMaxLegalPerSample * sizeof(uint16_t)));
@@ -1749,8 +1880,13 @@ struct DevScratch {
         CUDA_CHECK(cudaMallocHost(&h_hl_rows, hl_cap * sizeof(int32_t)));
         CUDA_CHECK(cudaMallocHost(&h_hl_tgts, hl_cap * sizeof(float)));
         CUDA_CHECK(cudaMallocHost(&h_hl_wts, hl_cap * sizeof(float)));
+        CUDA_CHECK(cudaMallocHost(&h_vl_rows, B * sizeof(int32_t)));
+        CUDA_CHECK(cudaMallocHost(&h_vl_tgts, B * sizeof(float)));
+        CUDA_CHECK(cudaMallocHost(&h_vl_wts, B * sizeof(float)));
+        CUDA_CHECK(cudaMallocHost(&h_legal_pi, static_cast<size_t>(B) * kMaxLegalPerSample * sizeof(float)));
+        CUDA_CHECK(cudaMallocHost(&h_legal_ref, static_cast<size_t>(B) * kMaxLegalPerSample * sizeof(float)));
         CUDA_CHECK(cudaMallocHost(&h_loss, sizeof(float)));
-        CUDA_CHECK(cudaMallocHost(&h_loss_parts, 4 * sizeof(float)));
+        CUDA_CHECK(cudaMallocHost(&h_loss_parts, 6 * sizeof(float)));
         CUDA_CHECK(cudaMallocHost(&h_gnorm_sq, sizeof(double)));
 
         pre_c.resize(cfg.prelude_layers);
@@ -1808,12 +1944,12 @@ struct DevScratch {
         auto frb = [](uint8_t*& p) { if (p) { cudaFree(p); p = nullptr; } };
         fru(d_in_toks); fru(d_legal_ids); fru(d_um_tgts); fru(d_mk_tgts); fru(d_mtp_tgts); fru(d_pr_good); fru(d_pr_bad);
         frb(d_sq_tgts); frb(d_sq_feat); frb(d_feat_drop);
-        fri(d_r_thinks); fri(d_legal_cnts); fri(d_um_rows); fri(d_mk_rows); fri(d_mk_sidx); fri(d_mtp_rows); fri(d_pr_rows); fri(d_hl_rows);
-        fr(d_um_wts); fr(d_um_lss); fr(d_mk_wts); fr(d_mk_lss); fr(d_mtp_wts); fr(d_mtp_lss); fr(d_sq_wts); fr(d_pr_wts); fr(d_hl_tgts); fr(d_hl_wts);
+        fri(d_r_thinks); fri(d_legal_cnts); fri(d_um_rows); fri(d_mk_rows); fri(d_mk_sidx); fri(d_mtp_rows); fri(d_pr_rows); fri(d_hl_rows); fri(d_vl_rows);
+        fr(d_um_wts); fr(d_um_lss); fr(d_mk_wts); fr(d_mk_lss); fr(d_mtp_wts); fr(d_mtp_lss); fr(d_sq_wts); fr(d_pr_wts); fr(d_hl_tgts); fr(d_hl_wts); fr(d_vl_tgts); fr(d_vl_wts); fr(d_legal_pi); fr(d_legal_ref);
         auto frh = [](auto*& p) { if (p) { cudaFreeHost(p); p = nullptr; } };
         frh(h_in_toks); frh(h_legal_ids); frh(h_um_tgts); frh(h_mk_tgts); frh(h_mtp_tgts); frh(h_sq_tgts); frh(h_sq_feat); frh(h_feat_drop); frh(h_pr_good); frh(h_pr_bad);
-        frh(h_r_thinks); frh(h_legal_cnts); frh(h_um_rows); frh(h_mk_rows); frh(h_mk_sidx); frh(h_mtp_rows); frh(h_pr_rows); frh(h_hl_rows);
-        frh(h_um_wts); frh(h_um_lss); frh(h_mk_wts); frh(h_mk_lss); frh(h_mtp_wts); frh(h_mtp_lss); frh(h_sq_wts); frh(h_pr_wts); frh(h_hl_tgts); frh(h_hl_wts);
+        frh(h_r_thinks); frh(h_legal_cnts); frh(h_um_rows); frh(h_mk_rows); frh(h_mk_sidx); frh(h_mtp_rows); frh(h_pr_rows); frh(h_hl_rows); frh(h_vl_rows);
+        frh(h_um_wts); frh(h_um_lss); frh(h_mk_wts); frh(h_mk_lss); frh(h_mtp_wts); frh(h_mtp_lss); frh(h_sq_wts); frh(h_pr_wts); frh(h_hl_tgts); frh(h_hl_wts); frh(h_vl_tgts); frh(h_vl_wts); frh(h_legal_pi); frh(h_legal_ref);
         frh(h_loss); frh(h_loss_parts); frh(h_gnorm_sq);
         for (auto& c : pre_c) c.free_all();
         pre_c.clear();
@@ -2212,6 +2348,7 @@ struct DevModel {
     DevParam final_norm;
     DevParam halt_w, halt_b;                       // Gen-5 p_halt head (D -> 1, saved in BL19)
     DevParam sq_head_w, sq_head_b;                 // Training-only Per-Square Safety Head (excluded from BL19)
+    DevParam val_w, val_b;                         // Training-only RL Value Head (D -> 1 tanh, excluded from BL19)
     std::vector<DevLinear> mtp_adapters;
     double* d_ste_sums = nullptr;
     __half* embed_f16 = nullptr;
@@ -2240,6 +2377,8 @@ struct DevModel {
         halt_b.init(1, 0.0f, rng, false, 0.0f);
         sq_head_w.init(static_cast<size_t>(7) * cfg.d_model, 1.0f / std::sqrt(static_cast<float>(cfg.d_model)), rng, true);
         sq_head_b.init(7, 0.0f, rng, false, 0.0f);
+        val_w.init(cfg.d_model, 0.02f, rng, true);
+        val_b.init(1, 0.0f, rng, false, 0.0f);
         mtp_adapters.resize(cfg.mtp_heads);
         for (int32_t m = 0; m < cfg.mtp_heads; ++m) mtp_adapters[m].init(cfg.d_model, cfg.d_model, rng);
         CUDA_CHECK(cudaMalloc(&d_ste_sums, std::max<size_t>(1, all_linears().size()) * sizeof(double)));
@@ -2263,6 +2402,8 @@ struct DevModel {
         halt_b.free_dev();
         sq_head_w.free_dev();
         sq_head_b.free_dev();
+        val_w.free_dev();
+        val_b.free_dev();
         for (auto& m : mtp_adapters) m.free_dev();
         mtp_adapters.clear();
     }
@@ -2280,12 +2421,18 @@ struct DevModel {
         return ps;
     }
 
-    std::vector<DevParam*> all_params() {
+    std::vector<DevParam*> blt5_params() {
         auto ps = core_blt4_params();
         ps.push_back(&atk_emb); ps.push_back(&def_emb);
         ps.push_back(&pin_emb); ps.push_back(&undef_emb);
         ps.push_back(&halt_w); ps.push_back(&halt_b);
         ps.push_back(&sq_head_w); ps.push_back(&sq_head_b);
+        return ps;
+    }
+
+    std::vector<DevParam*> all_params() {
+        auto ps = blt5_params();
+        ps.push_back(&val_w); ps.push_back(&val_b);
         return ps;
     }
 
@@ -2424,7 +2571,7 @@ struct DevModel {
         {
             std::ofstream os(tmp_path, std::ios::binary | std::ios::trunc);
             if (!os) return false;
-            auto ps = all_params();
+            auto ps = blt5_params();
             const char magic[4] = {'B', 'L', 'T', '5'};
             os.write(magic, 4);
             os.write(reinterpret_cast<const char*>(&cfg), sizeof(ModelConfig));
@@ -2460,12 +2607,87 @@ struct DevModel {
         if (!is.read(reinterpret_cast<char*>(&ef), 1)) return false;
         loaded_ema = (ef != 0);
         init(fc, 42, true);
-        for (auto* p : all_params()) {
+        for (auto* p : blt5_params()) {
             if (!read_f32_vec(is, p->h_w) || !read_f32_vec(is, p->h_m) || !read_f32_vec(is, p->h_v)) return false;
             if (loaded_ema && !read_f32_vec(is, p->h_ema)) return false;
             p->push_to_dev(loaded_ema);
         }
         return true;
+    }
+
+    bool save_ckpt_rl(const std::string& path, int32_t iter, int32_t step, float best_score, bool has_ema) {
+        pull_all(true, has_ema);
+        std::string tmp_path = path + ".tmp";
+        {
+            std::ofstream os(tmp_path, std::ios::binary | std::ios::trunc);
+            if (!os) return false;
+            const char magic[4] = {'B', 'L', 'T', '6'};
+            uint64_t iter64 = static_cast<uint64_t>(iter);
+            os.write(magic, 4);
+            os.write(reinterpret_cast<const char*>(&cfg), sizeof(ModelConfig));
+            os.write(reinterpret_cast<const char*>(&step), sizeof(int32_t));
+            os.write(reinterpret_cast<const char*>(&iter64), sizeof(uint64_t));
+            os.write(reinterpret_cast<const char*>(&best_score), sizeof(float));
+            uint8_t ef = has_ema ? 1 : 0;
+            os.write(reinterpret_cast<const char*>(&ef), 1);
+            for (auto* p : all_params()) {
+                write_f32_vec(os, p->h_w);
+                write_f32_vec(os, p->h_m);
+                write_f32_vec(os, p->h_v);
+                if (has_ema) write_f32_vec(os, p->h_ema);
+            }
+            os.flush();
+            if (!os) return false;
+        }
+        return std::rename(tmp_path.c_str(), path.c_str()) == 0;
+    }
+
+    bool load_ckpt_rl(const std::string& path, int32_t& iter, int32_t& step, float& best_score, bool& loaded_ema) {
+        std::ifstream is(path, std::ios::binary);
+        if (!is) return false;
+        char magic[4] = {};
+        if (!is.read(magic, 4)) return false;
+        bool is_v6 = (std::memcmp(magic, "BLT6", 4) == 0);
+        bool is_v5 = (std::memcmp(magic, "BLT5", 4) == 0);
+        if (!is_v6 && !is_v5) return false;
+        ModelConfig fc;
+        uint64_t cur64 = 0;
+        if (!is.read(reinterpret_cast<char*>(&fc), sizeof(ModelConfig))) return false;
+        if (!is.read(reinterpret_cast<char*>(&step), sizeof(int32_t))) return false;
+        if (!is.read(reinterpret_cast<char*>(&cur64), sizeof(uint64_t))) return false;
+        if (!is.read(reinterpret_cast<char*>(&best_score), sizeof(float))) return false;
+        uint8_t ef = 0;
+        if (!is.read(reinterpret_cast<char*>(&ef), 1)) return false;
+        loaded_ema = (ef != 0);
+        iter = is_v6 ? static_cast<int32_t>(cur64) : 0;
+        init(fc, 42, true);
+        auto ps = is_v6 ? all_params() : blt5_params();
+        for (auto* p : ps) {
+            if (!read_f32_vec(is, p->h_w) || !read_f32_vec(is, p->h_m) || !read_f32_vec(is, p->h_v)) return false;
+            if (loaded_ema && !read_f32_vec(is, p->h_ema)) return false;
+            if (!loaded_ema) p->h_ema = p->h_w;
+            p->push_to_dev(true);
+        }
+        if (!is_v6) {
+            val_w.push_to_dev(true);
+            val_b.push_to_dev(true);
+        }
+        return true;
+    }
+
+    std::vector<std::vector<float>> snapshot_weights_host(bool use_ema) {
+        pull_all(false, use_ema);
+        auto ps = all_params();
+        std::vector<std::vector<float>> snap(ps.size());
+        for (size_t i = 0; i < ps.size(); ++i) snap[i] = use_ema ? ps[i]->h_ema : ps[i]->h_w;
+        return snap;
+    }
+
+    void load_snapshot_to_dev_w(const std::vector<std::vector<float>>& snap) {
+        auto ps = all_params();
+        for (size_t i = 0; i < ps.size(); ++i) {
+            CUDA_CHECK(cudaMemcpy(ps[i]->w, snap[i].data(), ps[i]->n * sizeof(float), cudaMemcpyHostToDevice));
+        }
     }
 };
 
@@ -2490,7 +2712,8 @@ static float forward_backward_batch_gpu(cublasHandle_t cublas, DevModel& model, 
                                         int32_t sq_off = 0,
                                         float sq_posw_undef = 6.0f, float sq_posw_pin = 15.0f,
                                         float sq_see_w_lose = 6.0f, float sq_see_w_win = 6.0f,
-                                        float* out_loss_parts = nullptr) {
+                                        float* out_loss_parts = nullptr,
+                                        const RlBatchExtra* rl_extra = nullptr) {
     const int32_t B = static_cast<int32_t>(tok_ptrs.size());
     const auto& cfg = model.cfg;
     const int32_t T = ws.T, Ta = ws.Ta, Tb = ws.Tb, Ra = ws.Ra, max_Rb = ws.max_Rb;
@@ -2543,6 +2766,7 @@ static float forward_backward_batch_gpu(cublasHandle_t cublas, DevModel& model, 
             bool in_legal = false;
             bool want_mask = is_v5_seq ? is_root_move_v5(tgt, is_ref)
                                        : ((known_chess_seq && is_root_move_target_idx(tgt, move_tgt_idx, seq_len)) || (!known_chess_seq && tgt == move_tgt_idx));
+            if (rl_extra && tgt == tok::D1_TGT_V5) continue; // Handled by k_soft_policy_kl_fwd_bwd
             if (kc > 0 && want_mask) {
                 for (int32_t i = 0; i < kc; ++i) if (ll[i] == toks[tgt]) { in_legal = true; break; }
             }
@@ -2572,7 +2796,7 @@ static float forward_backward_batch_gpu(cublasHandle_t cublas, DevModel& model, 
         CUDA_CHECK(cudaMemcpyAsync(ws.d_feat_drop, ws.h_feat_drop, B, cudaMemcpyHostToDevice, 0));
     }
     CUDA_CHECK(cudaMemsetAsync(ws.d_loss, 0, sizeof(float), 0));
-    CUDA_CHECK(cudaMemsetAsync(ws.d_loss_parts, 0, 4 * sizeof(float), 0));
+    CUDA_CHECK(cudaMemsetAsync(ws.d_loss_parts, 0, 6 * sizeof(float), 0));
 
     // 2. Embed + Prelude + Inject
     k_embed_fwd<<<grid_for(BTD), 256>>>(ws.d_in_toks, model.embed.w, model.rank_emb.w, model.file_emb.w,
@@ -2779,6 +3003,47 @@ static float forward_backward_batch_gpu(cublasHandle_t cublas, DevModel& model, 
             ws.h_final, model.halt_w.w, model.halt_b.w, ws.d_hl_rows, ws.d_hl_tgts, ws.d_hl_wts,
             ws.dh_final, model.halt_w.g, model.halt_b.g, ws.d_loss, ws.d_loss_parts + 3, Rh, D);
     }
+    if (rl_extra && is_v5_seq) {
+        int32_t Rr = 0;
+        for (int32_t b = 0; b < B; ++b) {
+            int32_t kc = ws.h_legal_cnts[b];
+            if (kc > 0 && rl_extra->pi_legal_ptrs[b]) {
+                ws.h_mk_rows[Rr] = b * T + (tok::D1_TGT_V5 - 1);
+                ws.h_mk_sidx[Rr] = b;
+                ws.h_mk_wts[Rr] = rl_extra->policy_wt * sample_weights[b];
+                std::memcpy(ws.h_legal_pi + static_cast<size_t>(b) * kMaxLegalPerSample, rl_extra->pi_legal_ptrs[b], kc * sizeof(float));
+                if (!rl_extra->ref_legal_ptrs.empty() && rl_extra->ref_legal_ptrs[b]) {
+                    std::memcpy(ws.h_legal_ref + static_cast<size_t>(b) * kMaxLegalPerSample, rl_extra->ref_legal_ptrs[b], kc * sizeof(float));
+                } else {
+                    std::memset(ws.h_legal_ref + static_cast<size_t>(b) * kMaxLegalPerSample, 0, kc * sizeof(float));
+                }
+                ++Rr;
+            }
+            ws.h_vl_rows[b] = b * T + (tok::D1_TGT_V5 - 1);
+            ws.h_vl_tgts[b] = rl_extra->z_targets[b];
+            ws.h_vl_wts[b] = rl_extra->val_wt * sample_weights[b];
+        }
+        bool has_ref = (rl_extra->kl_beta > 0.0f && !rl_extra->ref_legal_ptrs.empty());
+        if (Rr > 0) {
+            CUDA_CHECK(cudaMemcpyAsync(ws.d_mk_rows, ws.h_mk_rows, Rr * sizeof(int32_t), cudaMemcpyHostToDevice, 0));
+            CUDA_CHECK(cudaMemcpyAsync(ws.d_mk_sidx, ws.h_mk_sidx, Rr * sizeof(int32_t), cudaMemcpyHostToDevice, 0));
+            CUDA_CHECK(cudaMemcpyAsync(ws.d_mk_wts, ws.h_mk_wts, Rr * sizeof(float), cudaMemcpyHostToDevice, 0));
+            CUDA_CHECK(cudaMemcpyAsync(ws.d_legal_pi, ws.h_legal_pi, static_cast<size_t>(B) * kMaxLegalPerSample * sizeof(float), cudaMemcpyHostToDevice, 0));
+            if (has_ref) CUDA_CHECK(cudaMemcpyAsync(ws.d_legal_ref, ws.h_legal_ref, static_cast<size_t>(B) * kMaxLegalPerSample * sizeof(float), cudaMemcpyHostToDevice, 0));
+            k_soft_policy_kl_fwd_bwd<<<Rr, 64>>>(
+                ws.h_final, model.embed.w, ws.d_mk_rows, ws.d_mk_sidx, ws.d_mk_wts, rl_extra->kl_beta,
+                ws.d_legal_cnts, ws.d_legal_ids, ws.d_legal_pi, has_ref ? ws.d_legal_ref : nullptr,
+                ws.dh_final, model.embed.g, ws.d_loss, ws.d_loss_parts + 4, Rr, D);
+        }
+        if (rl_extra->val_wt > 0.0f) {
+            CUDA_CHECK(cudaMemcpyAsync(ws.d_vl_rows, ws.h_vl_rows, B * sizeof(int32_t), cudaMemcpyHostToDevice, 0));
+            CUDA_CHECK(cudaMemcpyAsync(ws.d_vl_tgts, ws.h_vl_tgts, B * sizeof(float), cudaMemcpyHostToDevice, 0));
+            CUDA_CHECK(cudaMemcpyAsync(ws.d_vl_wts, ws.h_vl_wts, B * sizeof(float), cudaMemcpyHostToDevice, 0));
+            k_value_mse_fwd_bwd<<<B, 64>>>(
+                ws.h_final, model.val_w.w, model.val_b.w, ws.d_vl_rows, ws.d_vl_tgts, ws.d_vl_wts,
+                ws.dh_final, model.val_w.g, model.val_b.g, ws.d_loss, ws.d_loss_parts + 5, B, D);
+        }
+    }
     if (prof) prof->stop(prof->ce);
 
     // 8. Backward: Final Norm -> Coda -> Phase B -> Phase A -> Inject -> Prelude -> Embed
@@ -2861,14 +3126,16 @@ static float forward_backward_batch_gpu(cublasHandle_t cublas, DevModel& model, 
                                         B, T, D, V, model.is_gen2 ? 1 : 0, sq_off);
 
     CUDA_CHECK(cudaMemcpyAsync(ws.h_loss, ws.d_loss, sizeof(float), cudaMemcpyDeviceToHost, 0));
-    if (out_loss_parts) CUDA_CHECK(cudaMemcpyAsync(ws.h_loss_parts, ws.d_loss_parts, 4 * sizeof(float), cudaMemcpyDeviceToHost, 0));
+    if (out_loss_parts) CUDA_CHECK(cudaMemcpyAsync(ws.h_loss_parts, ws.d_loss_parts, 6 * sizeof(float), cudaMemcpyDeviceToHost, 0));
     CUDA_CHECK(cudaStreamSynchronize(0));
     if (out_loss_parts) {
         float tot = *ws.h_loss;
         out_loss_parts[1] = ws.h_loss_parts[1]; // sq
         out_loss_parts[2] = ws.h_loss_parts[2]; // pair
         out_loss_parts[3] = ws.h_loss_parts[3]; // halt
-        out_loss_parts[0] = tot - (out_loss_parts[1] + out_loss_parts[2] + out_loss_parts[3]); // ce
+        out_loss_parts[4] = ws.h_loss_parts[4]; // kl_sum
+        out_loss_parts[5] = ws.h_loss_parts[5]; // val_mse_sum
+        out_loss_parts[0] = tot - (out_loss_parts[1] + out_loss_parts[2] + out_loss_parts[3]);
     }
     return *ws.h_loss;
 }
@@ -3030,7 +3297,7 @@ static EvalMetrics run_eval_gpu(cublasHandle_t cublas, DevModel& m, DevScratch& 
             ptrs[b] = s.tokens;
             fptrs[b] = s.sq_feat;
         }
-        forward_hidden_batch_gpu(cublas, m, ws, ptrs.data(), fptrs.data(), rths.data(), bs, T, h_out);
+        cpu_eval::forward_hidden_batch_gpu(cublas, m, ws, ptrs.data(), fptrs.data(), rths.data(), bs, T, h_out);
         std::vector<double> ll(nt, 0.0);
         std::vector<size_t> locc(nt, 0), latk(nt, 0), ldef(nt, 0), lsee(nt, 0);
         std::vector<size_t> lutp(nt, 0), lupos(nt, 0), lupr(nt, 0), lptp(nt, 0), lppos(nt, 0), lppr(nt, 0);
@@ -3144,7 +3411,7 @@ static EvalMetrics run_eval_gpu(cublasHandle_t cublas, DevModel& m, DevScratch& 
             auto lids = extract_legal_ids(s.tokens, tok::BOARD_OFF_V5);
             if (!lids.empty()) { valid[b] = 1; mvcs[b] = std::move(lids); }
         }
-        forward_hidden_batch_gpu(cublas, m, ws, ptrs.data(), fptrs.data(), rths.data(), bs, tok::D1_TGT_V5, h_out);
+        cpu_eval::forward_hidden_batch_gpu(cublas, m, ws, ptrs.data(), fptrs.data(), rths.data(), bs, tok::D1_TGT_V5, h_out);
         for (int32_t b = 0; b < bs; ++b) if (valid[b]) {
             const auto& s = val[((base + b) * val.size()) / na];
             const float* hr = h_out.data() + (static_cast<size_t>(b) * tok::D1_TGT_V5 + (tok::D1_TGT_V5 - 1)) * D;
@@ -3449,9 +3716,433 @@ static int run_grad_check_cuda(cublasHandle_t cublas, float label_smooth, float 
         std::cout << "  cuda 1-bit STE vs pack max_err=" << std::scientific << max_1b_err
                   << " -> " << (ok1b ? "PASS" : "FAIL") << "\n";
     }
+    // Verify RL Value Head (tanh MSE) & Soft Policy + Anchor KL kernel gradients on T4.
+    {
+        ModelConfig rc;
+        rc.vocab_size = 224; rc.d_model = 16; rc.d_ff = 32; rc.n_heads = 2; rc.n_kv_heads = 1;
+        rc.window_size = 128; rc.prelude_layers = 1; rc.core_layers = 2; rc.coda_layers = 1;
+        rc.gqa_every = 2; rc.mtp_heads = 3; rc.max_loops = 2;
+        DevModel rm; rm.init(rc, 37, true);
+        DevScratch rws; rws.alloc(rc, 1, tok::SEQ_LEN_V5, tok::PHASE_SPLIT_V5, tok::R_PREFILL_V5, 2, false);
+        uint16_t rseq[tok::SEQ_LEN_V5];
+        for (int i = 0; i < tok::SEQ_LEN_V5; ++i) rseq[i] = static_cast<uint16_t>(i < 8 ? tok::MEM_BASE + i : (i < 72 ? 16 : (i == 72 ? 29 : 140)));
+        rseq[95] = tok::SYM_D; rseq[96] = 210; rseq[97] = tok::SYM_R; rseq[98] = 211;
+        rseq[99] = tok::SYM_C0; rseq[100] = tok::SYM_H; rseq[101] = tok::SYM_M; rseq[102] = 210; rseq[103] = tok::EOS;
+        for (int i = 104; i < tok::SEQ_LEN_V5; ++i) rseq[i] = tok::PAD;
+        const std::vector<uint16_t> r_legal = {210, 211, 212, 213};
+        const std::vector<float> r_pi = {0.60f, 0.25f, 0.10f, 0.05f};
+        const std::vector<float> r_ref = {0.40f, 0.30f, 0.20f, 0.10f};
+        RlBatchExtra rex;
+        rex.pi_legal_ptrs = {r_pi.data()};
+        rex.ref_legal_ptrs = {r_ref.data()};
+        rex.z_targets = {0.75f};
+        rex.policy_wt = 1.0f;
+        rex.kl_beta = 0.05f;
+        rex.val_wt = 0.50f;
+        std::vector<uint8_t> is_ref = {0};
+        auto r_eval = [&]() -> float {
+            rm.zero_grads();
+            rm.refresh_ste(false);
+            return forward_backward_batch_gpu(cublas, rm, rws, {rseq}, {0}, {1.0f}, {r_legal}, {2},
+                                              tok::SEQ_LEN_V5, tok::OUT_START_V5, tok::OUT_END_V5, -1,
+                                              tok::MOVE_DIRECT_V5, false, 0.0f, tok::BIDIR_PREFIX_V5,
+                                              false, nullptr, false, nullptr, 0.0f, nullptr, nullptr, nullptr,
+                                              &is_ref, nullptr, tok::BOARD_OFF_V5, 6.0f, 15.0f, 6.0f, 6.0f,
+                                              nullptr, &rex);
+        };
+        std::vector<std::tuple<std::string, DevParam*, std::array<size_t, 3>>> rl_checks = {
+            {"rl_val_w", &rm.val_w, {0, 7, 15}},
+            {"rl_val_b", &rm.val_b, {0, 0, 0}},
+            {"rl_pi_kl_emb", &rm.embed, {size_t(210) * 16 + 2, size_t(211) * 16 + 5, size_t(213) * 16 + 9}},
+        };
+        for (auto& [nm, p, idxs] : rl_checks) {
+            r_eval();
+            std::vector<float> sg(p->n);
+            CUDA_CHECK(cudaMemcpy(sg.data(), p->g, p->n * sizeof(float), cudaMemcpyDeviceToHost));
+            DevParam* pp = p;
+            float eps = (nm == "rl_pi_kl_emb") ? 2e-3f : 1e-2f;
+            float max_rel = 0.0f; bool ok = true;
+            for (size_t idx : idxs) {
+                float orig = 0.0f;
+                CUDA_CHECK(cudaMemcpy(&orig, pp->w + idx, sizeof(float), cudaMemcpyDeviceToHost));
+                auto fd_at = [&](float e) {
+                    float vp = orig + e, vm = orig - e;
+                    CUDA_CHECK(cudaMemcpy(pp->w + idx, &vp, sizeof(float), cudaMemcpyHostToDevice));
+                    float lp = r_eval();
+                    CUDA_CHECK(cudaMemcpy(pp->w + idx, &vm, sizeof(float), cudaMemcpyHostToDevice));
+                    float lm = r_eval();
+                    CUDA_CHECK(cudaMemcpy(pp->w + idx, &orig, sizeof(float), cudaMemcpyHostToDevice));
+                    return (lp - lm) / (2.0f * e);
+                };
+                float ana = sg[idx], num = fd_at(eps);
+                float aer = std::fabs(ana - num), sc = std::max(std::fabs(ana), std::fabs(num));
+                float rel = aer / std::max(1e-3f, sc);
+                if (aer > 1e-4f + 5e-3f * sc) {
+                    float num2 = fd_at(eps * 2.0f);
+                    float nr = (4.0f * num - num2) / 3.0f;
+                    aer = std::fabs(ana - nr); sc = std::max(std::fabs(ana), std::fabs(nr));
+                    rel = aer / std::max(1e-3f, sc);
+                    if (aer > 1e-4f + 5e-3f * sc) ok = false;
+                }
+                max_rel = std::max(max_rel, rel);
+            }
+            if (!ok) all_ok = false;
+            worst_rel = std::max(worst_rel, max_rel);
+            std::cout << "  cuda grad-check " << std::left << std::setw(18) << nm
+                      << " max_rel_err=" << std::scientific << max_rel << " -> " << (ok ? "PASS" : "FAIL") << "\n";
+        }
+        rws.free_all(); rm.free_all();
+    }
     ws.free_all(); model.free_all();
     std::cout << "Overall CUDA grad-check: " << (all_ok ? "PASS" : "FAIL") << " (worst_rel=" << worst_rel << std::fixed << ")\n";
     return all_ok ? 0 : 1;
+}
+
+// ============================================================================
+// 6b. Batched GPU Self-Play RL Loop (0 PGN / 0 .bld, pure 1-bit BL19 + BLT6)
+// ============================================================================
+struct RlConfig {
+    int32_t iters = 10;
+    int32_t envs = 64;
+    int32_t games_per_iter = 128;
+    int32_t sims = 24;
+    int32_t max_plies = 140;
+    int32_t adjudicate_mat = 8;
+    int32_t updates_per_iter = 100;
+    int32_t batch = 64;
+    int32_t replay_cap = 100000;
+    int32_t arena_games = 20;
+    float lr = 1e-4f, min_lr = 2e-5f, ema_decay = 0.995f;
+    float kl_beta = 0.02f, val_wt = 0.50f, feat_drop_p = 0.40f;
+    float sq_safety_weight = 0.20f, pair_rank_weight = 0.25f, halt_weight = 0.20f;
+    float sq_posw_undef = 6.0f, sq_posw_pin = 15.0f, sq_see_w_lose = 6.0f, sq_see_w_win = 6.0f;
+    bool use_fp16 = false;
+    bool from_scratch = false;
+    uint32_t seed = 42;
+    std::string init_gen4_path, init_gen5_path, resume_path;
+    std::string best_out = "best_chess_gen5_rl.bl19";
+    std::string ckpt_path = "chess_master_gen5_rl.bl15t";
+};
+
+static int run_rl_loop(cublasHandle_t cublas, const RlConfig& rc) {
+    DevModel model;
+    int32_t start_iter = 0, total_steps = 0;
+    float best_arena = 0.0f;
+    bool loaded_ema = false;
+    bool had_prior_best = false;
+    if (!rc.resume_path.empty()) {
+        if (!model.load_ckpt_rl(rc.resume_path, start_iter, total_steps, best_arena, loaded_ema)) {
+            std::cerr << "Failed to resume RL ckpt: " << rc.resume_path << "\n"; return 1;
+        }
+        had_prior_best = true;
+        std::cout << "RL resumed from " << rc.resume_path << " iter=" << start_iter << " step=" << total_steps << "\n";
+    } else if (!rc.init_gen5_path.empty()) {
+        if (!model.load_ckpt_rl(rc.init_gen5_path, start_iter, total_steps, best_arena, loaded_ema)) {
+            std::cerr << "Failed to init RL from BLT5/BLT6: " << rc.init_gen5_path << "\n"; return 1;
+        }
+        start_iter = 0; total_steps = 0; had_prior_best = true;
+        std::cout << "RL initialized from Gen-5 checkpoint: " << rc.init_gen5_path << "\n";
+    } else if (!rc.from_scratch && !rc.init_gen4_path.empty()) {
+        if (!model.init_from_gen4_blt4(rc.init_gen4_path, rc.seed)) {
+            std::cerr << "Failed to run Gen-4 surgery for RL: " << rc.init_gen4_path << "\n"; return 1;
+        }
+        had_prior_best = true;
+    } else {
+        ModelConfig cfg;
+        cfg.vocab_size = tok::VOCAB_SIZE; cfg.d_model = 512; cfg.d_ff = 1408;
+        cfg.n_heads = 16; cfg.n_kv_heads = 2; cfg.window_size = 128;
+        cfg.prelude_layers = 1; cfg.core_layers = 4; cfg.coda_layers = 1;
+        cfg.gqa_every = 2; cfg.mtp_heads = 3; cfg.max_loops = 6;
+        model.init(cfg, rc.seed, true);
+        std::cout << "RL initialized from scratch (1-bit Zero, d=" << cfg.d_model << ", ff=" << cfg.d_ff << ")\n";
+    }
+
+    const int32_t D = model.cfg.d_model;
+    const bool use_ema = (rc.ema_decay > 0.0f);
+    const int32_t gpu_batch = std::max<int32_t>(1, rc.batch);
+    DevScratch ws;
+    ws.alloc(model.cfg, gpu_batch, tok::SEQ_LEN_V5, tok::PHASE_SPLIT_V5, tok::R_PREFILL_V5, 2, true);
+    auto params = model.all_params();
+    RingReplayBuffer replay(static_cast<size_t>(rc.replay_cap));
+    std::mt19937 rng(rc.seed);
+    std::uniform_real_distribution<float> uf(0.0f, 1.0f);
+
+    // Host snapshot of current champion (used for Arena & initial BL19 export).
+    std::vector<std::vector<float>> best_snap = model.snapshot_weights_host(use_ema);
+    if (had_prior_best) model.save_bl19(rc.best_out, use_ema);
+    std::vector<std::vector<float>> cand_snap;
+    std::vector<float> h_buf, h_vw, h_vb, h_emb;
+    auto sync_host_heads = [&]() {
+        h_vw.resize(model.val_w.n);
+        h_vb.resize(model.val_b.n);
+        h_emb.resize(model.embed.n);
+        CUDA_CHECK(cudaMemcpy(h_vw.data(), model.val_w.w, h_vw.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(h_vb.data(), model.val_b.w, h_vb.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(h_emb.data(), model.embed.w, h_emb.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    };
+
+    auto gpu_eval_active = [&](const std::vector<const uint16_t*>& in95_ptrs,
+                               const std::vector<const uint8_t*>& feat_ptrs,
+                               const std::vector<std::vector<uint16_t>>& legal_lists,
+                               std::vector<std::vector<float>>& out_logits,
+                               std::vector<float>& out_vals) {
+        size_t N = in95_ptrs.size();
+        out_logits.resize(N);
+        out_vals.assign(N, 0.0f);
+        for (size_t base = 0; base < N; base += static_cast<size_t>(ws.B)) {
+            int32_t bs = static_cast<int32_t>(std::min<size_t>(ws.B, N - base));
+            std::vector<uint16_t> seqs(static_cast<size_t>(bs) * tok::D1_TGT_V5);
+            std::vector<const uint16_t*> ptrs(bs);
+            std::vector<const uint8_t*> fptrs(bs);
+            std::vector<int32_t> rths(bs, 2);
+            for (int32_t b = 0; b < bs; ++b) {
+                uint16_t* dst = seqs.data() + static_cast<size_t>(b) * tok::D1_TGT_V5;
+                std::memcpy(dst, in95_ptrs[base + b], tok::IN_LEN_V5 * sizeof(uint16_t));
+                dst[tok::D1_POS_V5] = tok::SYM_D;
+                ptrs[b] = dst;
+                fptrs[b] = feat_ptrs[base + b];
+            }
+            cpu_eval::forward_hidden_batch_gpu(cublas, model, ws, ptrs.data(), fptrs.data(), rths.data(), bs, tok::D1_TGT_V5, h_buf);
+            for (int32_t b = 0; b < bs; ++b) {
+                const float* hr = h_buf.data() + (static_cast<size_t>(b) * tok::D1_TGT_V5 + (tok::D1_TGT_V5 - 1)) * D;
+                const auto& ll = legal_lists[base + b];
+                auto& lg = out_logits[base + b];
+                lg.resize(ll.size());
+                for (size_t i = 0; i < ll.size(); ++i) {
+                    lg[i] = cpu_eval::dot_f32(h_emb.data() + static_cast<size_t>(ll[i]) * D, hr, D);
+                }
+                out_vals[base + b] = std::tanh(cpu_eval::dot_f32(h_vw.data(), hr, D) + h_vb[0]);
+            }
+        }
+    };
+
+    const float beta1 = 0.9f, beta2 = 0.999f, eps = 1e-8f, wd = 0.01f, max_norm = 1.0f;
+    for (int32_t it = start_iter + 1; it <= start_iter + rc.iters; ++it) {
+        auto t_it0 = std::chrono::steady_clock::now();
+
+        // 1. Self-play with current champion EMA weights
+        model.load_snapshot_to_dev_w(best_snap);
+        model.refresh_ste(true, false);
+        sync_host_heads();
+        RlEvalBatchFn sp_eval = [&](const std::vector<const uint16_t*>& ip, const std::vector<const uint8_t*>& fp,
+                                    const std::vector<std::vector<uint16_t>>& ll, std::vector<std::vector<float>>& ol,
+                                    std::vector<float>& ov) { gpu_eval_active(ip, fp, ll, ol, ov); };
+        RlGameStats gs;
+        rl_run_batched_games(rc.games_per_iter, rc.envs, rc.sims, rc.max_plies, rc.adjudicate_mat,
+                             true, 0.1f, sp_eval, sp_eval, false, rng, &replay, &gs, nullptr);
+        // Restore live training weights before gradient updates
+        for (auto* p : params) CUDA_CHECK(cudaMemcpy(p->w, p->h_w.data(), p->n * sizeof(float), cudaMemcpyHostToDevice));
+
+        // 2. K gradient updates from RingReplayBuffer
+        auto t_tr0 = std::chrono::steady_clock::now();
+        double kl_acc = 0.0, vloss_acc = 0.0;
+        int32_t kl_cnt = 0;
+        float prog = (rc.iters > 1) ? float(it - start_iter - 1) / float(rc.iters - 1) : 1.0f;
+        float cur_lr = rc.min_lr + 0.5f * (rc.lr - rc.min_lr) * (1.0f + std::cos(3.14159265f * prog));
+
+        if (replay.size() >= static_cast<size_t>(gpu_batch)) {
+            for (int32_t u = 0; u < rc.updates_per_iter; ++u) {
+                std::vector<RlSample> aug_s(gpu_batch);
+                std::vector<const uint16_t*> tok_ptrs(gpu_batch);
+                std::vector<const uint8_t*> sq_ptrs(gpu_batch), ft_ptrs(gpu_batch);
+                std::vector<uint8_t> drops(gpu_batch, 0), fdrops(gpu_batch, 0), is_refs(gpu_batch, 0);
+                std::vector<float> sws(gpu_batch, 1.0f);
+                std::vector<int32_t> rths(gpu_batch, 2);
+                std::vector<std::vector<uint16_t>> llegals(gpu_batch);
+                std::vector<std::vector<float>> pi_dense(gpu_batch), ref_dense(gpu_batch);
+                std::vector<PairItem> pairs;
+                std::vector<HaltItem> halts;
+                RlBatchExtra rex;
+                rex.pi_legal_ptrs.resize(gpu_batch, nullptr);
+                rex.z_targets.resize(gpu_batch, 0.0f);
+                rex.policy_wt = 1.0f; rex.kl_beta = rc.kl_beta; rex.val_wt = rc.val_wt;
+
+                for (int32_t b = 0; b < gpu_batch; ++b) {
+                    const RlSample& raw = replay.sample(rng);
+                    bool cs = (uf(rng) < 0.5f);
+                    bool hf = (uf(rng) < 0.5f);
+                    rl_augment_sample(raw, cs, hf, aug_s[b]);
+                    tok_ptrs[b] = aug_s[b].tokens;
+                    sq_ptrs[b] = aug_s[b].sq_safety;
+                    ft_ptrs[b] = aug_s[b].sq_feat;
+                    fdrops[b] = (uf(rng) < rc.feat_drop_p) ? 1 : 0;
+                    is_refs[b] = aug_s[b].is_refute;
+                    rex.z_targets[b] = aug_s[b].z_outcome;
+                    llegals[b] = extract_legal_ids(aug_s[b].tokens, tok::BOARD_OFF_V5);
+                    if (!llegals[b].empty()) {
+                        pi_dense[b].assign(llegals[b].size(), 0.0f);
+                        float ps = 0.0f;
+                        for (int k = 0; k < aug_s[b].n_pi && k < MAX_RL_PI; ++k) {
+                            for (size_t j = 0; j < llegals[b].size(); ++j) {
+                                if (llegals[b][j] == aug_s[b].pi_ids[k]) {
+                                    pi_dense[b][j] += aug_s[b].pi_probs[k];
+                                    ps += aug_s[b].pi_probs[k];
+                                    break;
+                                }
+                            }
+                        }
+                        if (ps > 0.0f) for (float& v : pi_dense[b]) v /= ps;
+                        else for (float& v : pi_dense[b]) v = 1.0f / static_cast<float>(llegals[b].size());
+                        rex.pi_legal_ptrs[b] = pi_dense[b].data();
+                    }
+                    if (rc.pair_rank_weight > 0.0f && aug_s[b].n_pairs > 0) {
+                        int32_t np = std::min<int32_t>(aug_s[b].n_pairs, MAX_PAIRS_V4);
+                        float pw = rc.pair_rank_weight / static_cast<float>(np);
+                        int32_t mv_row = b * (tok::SEQ_LEN_V5 - 1) + (aug_s[b].is_refute ? tok::MOVE_REFUTE_V5 : tok::MOVE_DIRECT_V5) - 1;
+                        for (int32_t k = 0; k < np; ++k) pairs.push_back({mv_row, aug_s[b].pair_good[k], aug_s[b].pair_bad[k], pw});
+                    }
+                    if (rc.halt_weight > 0.0f) {
+                        int32_t base_row = b * (tok::SEQ_LEN_V5 - 1);
+                        if (aug_s[b].is_refute) {
+                            halts.push_back({base_row + tok::H1_TGT_V5 - 1, 0.0f, 0.5f * rc.halt_weight});
+                            halts.push_back({base_row + tok::H2_TGT_V5 - 1, 1.0f, 0.5f * rc.halt_weight});
+                        } else {
+                            halts.push_back({base_row + tok::H1_TGT_V5 - 1, 1.0f, rc.halt_weight});
+                        }
+                    }
+                }
+
+                // Compute EMA anchor probs for KL regularization
+                if (rc.kl_beta > 0.0f && use_ema) {
+                    for (auto* p : params) std::swap(p->w, p->ema_w);
+                    model.refresh_ste(true, false);
+                    CUDA_CHECK(cudaMemcpy(h_emb.data(), model.embed.w, h_emb.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                    cpu_eval::forward_hidden_batch_gpu(cublas, model, ws, tok_ptrs.data(), ft_ptrs.data(), rths.data(), gpu_batch, tok::D1_TGT_V5, h_buf);
+                    rex.ref_legal_ptrs.resize(gpu_batch, nullptr);
+                    for (int32_t b = 0; b < gpu_batch; ++b) if (!llegals[b].empty()) {
+                        const float* hr = h_buf.data() + (static_cast<size_t>(b) * tok::D1_TGT_V5 + (tok::D1_TGT_V5 - 1)) * D;
+                        ref_dense[b].resize(llegals[b].size());
+                        for (size_t j = 0; j < llegals[b].size(); ++j)
+                            ref_dense[b][j] = cpu_eval::dot_f32(h_emb.data() + static_cast<size_t>(llegals[b][j]) * D, hr, D);
+                        rl_softmax_inplace(ref_dense[b], 1.0f);
+                        rex.ref_legal_ptrs[b] = ref_dense[b].data();
+                    }
+                    for (auto* p : params) std::swap(p->w, p->ema_w);
+                }
+
+                model.zero_grads();
+                model.refresh_ste(true, rc.use_fp16);
+                float lparts[6] = {};
+                forward_backward_batch_gpu(cublas, model, ws, tok_ptrs, drops, sws, llegals, rths,
+                                           tok::SEQ_LEN_V5, tok::OUT_START_V5, tok::OUT_END_V5, -1,
+                                           tok::MOVE_REFUTE_V5, true, 0.0f, tok::BIDIR_PREFIX_V5,
+                                           rc.use_fp16, nullptr, false, &sq_ptrs, rc.sq_safety_weight,
+                                           &pairs, &ft_ptrs, &fdrops, &is_refs, &halts,
+                                           tok::BOARD_OFF_V5, rc.sq_posw_undef, rc.sq_posw_pin,
+                                           rc.sq_see_w_lose, rc.sq_see_w_win, lparts, &rex);
+                kl_acc += lparts[4] / static_cast<double>(gpu_batch);
+                vloss_acc += lparts[5] / static_cast<double>(gpu_batch);
+                ++kl_cnt;
+
+                ++total_steps;
+                CUDA_CHECK(cudaMemsetAsync(ws.d_gnorm_sq, 0, sizeof(double), 0));
+                for (auto* p : params) k_grad_sq_sum<<<std::min(128, grid_for(static_cast<int64_t>(p->n))), 256>>>(p->g, static_cast<int64_t>(p->n), ws.d_gnorm_sq);
+                CUDA_CHECK(cudaMemcpyAsync(ws.h_gnorm_sq, ws.d_gnorm_sq, sizeof(double), cudaMemcpyDeviceToHost, 0));
+                CUDA_CHECK(cudaStreamSynchronize(0));
+                double inv_b = 1.0 / static_cast<double>(gpu_batch);
+                double gnorm = std::sqrt(*ws.h_gnorm_sq * inv_b * inv_b);
+                float gscale = static_cast<float>(inv_b);
+                if (gnorm > max_norm) gscale *= static_cast<float>(max_norm / (gnorm + 1e-12));
+                float bc1 = 1.0f - std::pow(beta1, static_cast<float>(total_steps));
+                float bc2 = 1.0f - std::pow(beta2, static_cast<float>(total_steps));
+                for (auto* p : params) {
+                    k_adamw_ema<<<grid_for(static_cast<int64_t>(p->n)), 256>>>(
+                        p->w, p->g, p->m, p->v, p->ema_w, static_cast<int64_t>(p->n),
+                        cur_lr, beta1, beta2, eps, p->decay ? wd : 0.0f, bc1, bc2, gscale, rc.ema_decay, use_ema ? 1 : 0);
+                }
+            }
+            model.pull_all(true, use_ema); // Sync both live h_w and h_ema back for next iter & BLT6 ckpt
+        }
+        double tr_sec = std::max(1e-3, std::chrono::duration<double>(std::chrono::steady_clock::now() - t_tr0).count());
+        double steps_per_sec = static_cast<double>(kl_cnt) / tr_sec;
+
+        // 3. Measure sq_see accuracy on recent replay positions
+        cand_snap = model.snapshot_weights_host(use_ema);
+        double sq_see_pct = 0.0;
+        if (replay.size() > 0) {
+            size_t n_ev = std::min<size_t>(256, replay.size());
+            size_t see_ok = 0, see_occ = 0;
+            model.load_snapshot_to_dev_w(cand_snap);
+            model.refresh_ste(true, false);
+            std::vector<float> sqw(model.sq_head_w.n), sqb(model.sq_head_b.n);
+            CUDA_CHECK(cudaMemcpy(sqw.data(), model.sq_head_w.w, sqw.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(sqb.data(), model.sq_head_b.w, sqb.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            for (size_t base = 0; base < n_ev; base += static_cast<size_t>(ws.B)) {
+                int32_t bs = static_cast<int32_t>(std::min<size_t>(ws.B, n_ev - base));
+                std::vector<const uint16_t*> ptrs(bs);
+                std::vector<const uint8_t*> fptrs(bs);
+                std::vector<int32_t> rths(bs, 2);
+                for (int32_t b = 0; b < bs; ++b) {
+                    const RlSample& sp = replay.buf[(replay.head + replay.cap - 1 - (base + b)) % replay.cap];
+                    ptrs[b] = sp.tokens; fptrs[b] = sp.sq_feat;
+                }
+                cpu_eval::forward_hidden_batch_gpu(cublas, model, ws, ptrs.data(), fptrs.data(), rths.data(), bs, tok::IN_LEN_V5, h_buf);
+                for (int32_t b = 0; b < bs; ++b) {
+                    const RlSample& sp = replay.buf[(replay.head + replay.cap - 1 - (base + b)) % replay.cap];
+                    const float* hb = h_buf.data() + static_cast<size_t>(b) * tok::IN_LEN_V5 * D;
+                    for (int32_t sq = 0; sq < 64; ++sq) if (sp.sq_safety[sq] & SQF_OCCUPIED) {
+                        const float* hs = hb + static_cast<size_t>(tok::BOARD_OFF_V5 + sq) * D;
+                        float z4 = cpu_eval::dot_f32(sqw.data() + 4 * D, hs, D) + sqb[4];
+                        float z5 = cpu_eval::dot_f32(sqw.data() + 5 * D, hs, D) + sqb[5];
+                        float z6 = cpu_eval::dot_f32(sqw.data() + 6 * D, hs, D) + sqb[6];
+                        int32_t ps = (z5 >= z4 && z5 >= z6) ? 1 : ((z6 >= z4) ? 2 : 0);
+                        int32_t ys = (sp.sq_safety[sq] >> SQF_SEE_SHIFT) & SQF_SEE_MASK;
+                        ++see_occ; if (ps == ys) ++see_ok;
+                    }
+                }
+            }
+            sq_see_pct = see_occ ? (100.0 * see_ok / see_occ) : 0.0;
+        }
+
+        // 4. Symmetric 20-game Arena: candidate vs best_rl
+        int loaded_side = -1; // 0=cand, 1=best
+        auto arena_cand = [&](const std::vector<const uint16_t*>& ip, const std::vector<const uint8_t*>& fp,
+                              const std::vector<std::vector<uint16_t>>& ll, std::vector<std::vector<float>>& ol, std::vector<float>& ov) {
+            if (loaded_side != 0) { model.load_snapshot_to_dev_w(cand_snap); model.refresh_ste(true, false); sync_host_heads(); loaded_side = 0; }
+            gpu_eval_active(ip, fp, ll, ol, ov);
+        };
+        auto arena_best = [&](const std::vector<const uint16_t*>& ip, const std::vector<const uint8_t*>& fp,
+                              const std::vector<std::vector<uint16_t>>& ll, std::vector<std::vector<float>>& ol, std::vector<float>& ov) {
+            if (loaded_side != 1) { model.load_snapshot_to_dev_w(best_snap); model.refresh_ste(true, false); sync_host_heads(); loaded_side = 1; }
+            gpu_eval_active(ip, fp, ll, ol, ov);
+        };
+        RlArenaStats as;
+        rl_run_batched_games(rc.arena_games, std::min(rc.envs, rc.arena_games), rc.sims, rc.max_plies, rc.adjudicate_mat,
+                             false, 0.05f, arena_cand, arena_best, true, rng, nullptr, nullptr, &as);
+        double ar_pct = as.score_pct();
+        bool promoted = (ar_pct >= 55.0) || (!had_prior_best && it == 1);
+        if (promoted) {
+            best_snap = cand_snap;
+            best_arena = static_cast<float>(ar_pct);
+            had_prior_best = true;
+            model.save_bl19(rc.best_out, use_ema);
+        }
+        // Restore training weights before saving BLT6 master checkpoint
+        for (auto* p : params) CUDA_CHECK(cudaMemcpy(p->w, p->h_w.data(), p->n * sizeof(float), cudaMemcpyHostToDevice));
+        if (!rc.ckpt_path.empty()) model.save_ckpt_rl(rc.ckpt_path, it, total_steps, best_arena, use_ema);
+
+        double avg_plies = gs.games > 0 ? double(gs.total_plies) / gs.games : 0.0;
+        double ref_rate = gs.total_samples > 0 ? 100.0 * gs.refute_samples / gs.total_samples : 0.0;
+        double kl_avg = kl_cnt > 0 ? kl_acc / kl_cnt : 0.0;
+        double vl_avg = kl_cnt > 0 ? vloss_acc / kl_cnt : 0.0;
+        double it_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_it0).count();
+        std::cout << "[RL iter " << it << "/" << (start_iter + rc.iters) << "]"
+                  << " games=" << gs.games
+                  << " | W/D/L=" << gs.wins_w << "/" << gs.draws << "/" << gs.wins_b
+                  << " | avg_plies=" << std::fixed << std::setprecision(1) << avg_plies
+                  << " | self_refute_rate=" << ref_rate << "%"
+                  << " | policy_kl=" << std::setprecision(4) << kl_avg
+                  << " | val_loss=" << vl_avg
+                  << " | sq_see=" << std::setprecision(2) << sq_see_pct << "%"
+                  << " | arena_score=" << ar_pct << "% (" << as.cand_w << "/" << as.draws << "/" << as.cand_l << ")"
+                  << " | steps/sec=" << std::setprecision(2) << steps_per_sec
+                  << " | replay=" << replay.size()
+                  << " | t=" << std::setprecision(1) << it_sec << "s"
+                  << " | promoted=" << (promoted ? "YES" : "NO") << "\n" << std::flush;
+    }
+    ws.free_all();
+    model.free_all();
+    return 0;
 }
 
 // ============================================================================
@@ -3468,11 +4159,13 @@ int main(int argc, char** argv) {
     CUBLAS_CHECK(cublasSetMathMode(cublas, CUBLAS_DEFAULT_MATH));
 
     bool do_grad_check = false;
+    bool do_rl = false;
     bool use_tac_cls_weight = false;
     float label_smooth = 0.0f, tactical_boost = 1.0f;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--grad-check") do_grad_check = true;
+        else if (a == "--rl") do_rl = true;
         else if (a == "--tac-cls-weight") use_tac_cls_weight = true;
         else if (a == "--no-tac-cls-weight") use_tac_cls_weight = false;
         else if (a == "--label-smooth" && i + 1 < argc) label_smooth = std::max(0.0f, std::min(0.5f, std::strtof(argv[++i], nullptr)));
@@ -3480,6 +4173,42 @@ int main(int argc, char** argv) {
     }
     if (do_grad_check) {
         int rc = run_grad_check_cuda(cublas, label_smooth, tactical_boost, use_tac_cls_weight);
+        cublasDestroy(cublas);
+        return rc;
+    }
+    if (do_rl) {
+        RlConfig rcfg;
+        for (int i = 1; i < argc; ++i) {
+            std::string a = argv[i];
+            if (a == "--rl-iters" && i + 1 < argc) rcfg.iters = std::max(1, std::atoi(argv[++i]));
+            else if (a == "--rl-envs" && i + 1 < argc) rcfg.envs = std::max(1, std::min(128, std::atoi(argv[++i])));
+            else if (a == "--rl-games" && i + 1 < argc) rcfg.games_per_iter = std::max(2, std::atoi(argv[++i]));
+            else if (a == "--rl-sims" && i + 1 < argc) rcfg.sims = std::max(1, std::atoi(argv[++i]));
+            else if (a == "--rl-max-plies" && i + 1 < argc) rcfg.max_plies = std::max(16, std::atoi(argv[++i]));
+            else if (a == "--rl-adjudicate" && i + 1 < argc) rcfg.adjudicate_mat = std::max(2, std::atoi(argv[++i]));
+            else if (a == "--rl-updates" && i + 1 < argc) rcfg.updates_per_iter = std::max(1, std::atoi(argv[++i]));
+            else if (a == "--rl-replay" && i + 1 < argc) rcfg.replay_cap = std::max(1000, std::atoi(argv[++i]));
+            else if (a == "--rl-arena" && i + 1 < argc) rcfg.arena_games = std::max(2, std::atoi(argv[++i]));
+            else if (a == "--batch" && i + 1 < argc) rcfg.batch = std::max(1, std::atoi(argv[++i]));
+            else if (a == "--lr" && i + 1 < argc) rcfg.lr = std::strtof(argv[++i], nullptr);
+            else if (a == "--min-lr" && i + 1 < argc) rcfg.min_lr = std::strtof(argv[++i], nullptr);
+            else if (a == "--ema" && i + 1 < argc) rcfg.ema_decay = std::max(0.0f, std::min(0.99999f, std::strtof(argv[++i], nullptr)));
+            else if (a == "--kl-beta" && i + 1 < argc) rcfg.kl_beta = std::max(0.0f, std::strtof(argv[++i], nullptr));
+            else if (a == "--val-weight" && i + 1 < argc) rcfg.val_wt = std::max(0.0f, std::strtof(argv[++i], nullptr));
+            else if (a == "--feat-drop" && i + 1 < argc) rcfg.feat_drop_p = std::max(0.0f, std::min(1.0f, std::strtof(argv[++i], nullptr)));
+            else if (a == "--sq-safety-weight" && i + 1 < argc) rcfg.sq_safety_weight = std::max(0.0f, std::strtof(argv[++i], nullptr));
+            else if (a == "--pair-rank-weight" && i + 1 < argc) rcfg.pair_rank_weight = std::max(0.0f, std::strtof(argv[++i], nullptr));
+            else if (a == "--halt-weight" && i + 1 < argc) rcfg.halt_weight = std::max(0.0f, std::strtof(argv[++i], nullptr));
+            else if (a == "--init-gen4" && i + 1 < argc) rcfg.init_gen4_path = argv[++i];
+            else if (a == "--init-gen5" && i + 1 < argc) rcfg.init_gen5_path = argv[++i];
+            else if (a == "--resume" && i + 1 < argc) rcfg.resume_path = argv[++i];
+            else if (a == "--from-scratch") rcfg.from_scratch = true;
+            else if (a == "--best-out" && i + 1 < argc) rcfg.best_out = argv[++i];
+            else if (a == "--ckpt" && i + 1 < argc) rcfg.ckpt_path = argv[++i];
+            else if (a == "--fp16") rcfg.use_fp16 = true;
+            else if (a == "--seed" && i + 1 < argc) rcfg.seed = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+        }
+        int rc = run_rl_loop(cublas, rcfg);
         cublasDestroy(cublas);
         return rc;
     }
@@ -3681,7 +4410,7 @@ int main(int argc, char** argv) {
         prof.start();
         model.refresh_ste(true, use_fp16);
         prof.stop(prof.ste);
-        float lparts[4] = {};
+        float lparts[6] = {};
         bool want_log = (s == start_step + 1 || s % 50 == 0 || s == end_step);
         float loss_sum = forward_backward_batch_gpu(cublas, model, ws, cur_b.tok_ptrs, cur_b.drops, cur_b.sws, cur_b.llegals, cur_b.rths,
                                                     tok::SEQ_LEN_V5, tok::OUT_START_V5, tok::OUT_END_V5, -1,
