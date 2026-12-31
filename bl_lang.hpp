@@ -520,8 +520,8 @@ struct ChessBoard {
             ep_sq = int8_t((ep_s[1] - '1') * 8 + (ep_s[0] - 'a'));
         }
         int32_t hm = 0, fm = 1;
-        if (iss >> hm) halfmove = std::max(0, hm);
-        if (iss >> fm) fullmove = std::max(1, fm);
+        if (iss >> hm) halfmove = std::max(int32_t(0), hm);
+        if (iss >> fm) fullmove = std::max(int32_t(1), fm);
         return true;
     }
 
@@ -1657,7 +1657,12 @@ struct AlignedVec {
         if (n == 0) return;
         size_t bytes = n * sizeof(T);
         size_t rounded = (bytes + 31) & ~size_t(31);
+#if defined(ESP_PLATFORM)
+        void* raw = nullptr;
+        if (posix_memalign(&raw, 32, rounded) == 0) data_ptr = static_cast<T*>(raw);
+#else
         data_ptr = static_cast<T*>(std::aligned_alloc(32, rounded));
+#endif
         if (!data_ptr) std::abort();
         if (bytes < rounded) std::memset(reinterpret_cast<uint8_t*>(data_ptr) + bytes, 0, rounded - bytes);
         if constexpr (std::is_trivially_copyable_v<T>) {
@@ -1676,6 +1681,75 @@ struct AlignedVec {
     T& operator[](size_t i) { return data_ptr[i]; }
     const T& operator[](size_t i) const { return data_ptr[i]; }
 };
+
+// Fast 0-ply safety filter shared by PC bitloop_engine and ESP32-S3 bl19_s3:
+// mate-in-1 > top-5 <M> logits with repetition, opp mate-in-1, and SEE/qsearch blunder penalties.
+inline size_t select_fast0_move(const ChessBoard& board,
+                                const std::vector<Move>& legal,
+                                const std::vector<float>& mv_logits,
+                                const std::vector<uint64_t>& pos_history,
+                                bool& out_forced_mate) {
+    out_forced_mate = false;
+    if (legal.size() <= 1 || mv_logits.size() != legal.size()) return 0;
+    for (size_t i = 0; i < legal.size(); ++i) {
+        ChessBoard nb = board;
+        nb.make_move(legal[i]);
+        if (nb.in_check(nb.white_to_move) && nb.generate_legal().empty()) {
+            out_forced_mate = true;
+            return i;
+        }
+    }
+    std::vector<size_t> order(legal.size());
+    for (size_t i = 0; i < legal.size(); ++i) order[i] = i;
+    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return mv_logits[a] > mv_logits[b]; });
+
+    const float mat_before = static_cast<float>(board.material_diff_stm());
+    auto allows_opp_mate1 = [](const ChessBoard& nb, const std::vector<Move>& opp) -> bool {
+        for (const auto& om : opp) {
+            ChessBoard b2 = nb;
+            b2.make_move(om);
+            if (b2.in_check(b2.white_to_move) && b2.generate_legal().empty()) return true;
+        }
+        return false;
+    };
+
+    const size_t top_k = std::min<size_t>(5, order.size());
+    size_t best_idx = order[0];
+    float best_sc = -1e30f;
+    bool all_opp_m1 = true;
+    for (size_t k = 0; k < top_k; ++k) {
+        size_t idx = order[k];
+        ChessBoard nb = board;
+        nb.make_move(legal[idx]);
+        float pen = 0.0f;
+        uint64_t nh = nb.zobrist_hash();
+        int rep_hits = static_cast<int>(std::count(pos_history.begin(), pos_history.end(), nh));
+        if (rep_hits > 0 && mat_before > -3.0f) pen -= 12.0f * static_cast<float>(rep_hits);
+        auto opp = nb.generate_legal();
+        if (opp.empty()) {
+            all_opp_m1 = false;
+            if (mat_before >= 3.0f) pen -= 15.0f;
+        } else if (allows_opp_mate1(nb, opp)) {
+            pen -= 100.0f;
+        } else {
+            all_opp_m1 = false;
+            float q_after = -ChessBoard::qsearch_material(nb, 2, -1e9f, 1e9f);
+            float delta = q_after - mat_before;
+            if (delta <= -2.0f) pen -= (10.0f - delta);
+        }
+        float sc = mv_logits[idx] + pen;
+        if (sc > best_sc) { best_sc = sc; best_idx = idx; }
+    }
+    if (all_opp_m1) {
+        for (size_t k = top_k; k < order.size(); ++k) {
+            ChessBoard nb = board;
+            nb.make_move(legal[order[k]]);
+            auto opp = nb.generate_legal();
+            if (opp.empty() || !allows_opp_mate1(nb, opp)) return order[k];
+        }
+    }
+    return best_idx;
+}
 
 class ThreadPool {
 public:
@@ -1883,7 +1957,7 @@ static inline float quantize_absmax_i8(const float* x, int32_t in_dim, int32_t i
     sum = hsum_epi32(vsum);
 #endif
     for (; i < in_dim; ++i) {
-        int32_t q = std::max(-127, std::min(127, static_cast<int32_t>(std::lrintf(x[i] * inv))));
+        int32_t q = std::max(int32_t(-127), std::min(int32_t(127), static_cast<int32_t>(std::lrintf(x[i] * inv))));
         dst[i] = static_cast<int8_t>(q);
         sum += q;
     }
@@ -2167,7 +2241,7 @@ struct BitLinear {
                            int32_t B, float* out_batch) const {
         if (is_1bit) {
             for (int32_t b0 = 0; b0 < B; b0 += 4) {
-                int32_t cur = std::min(4, B - b0);
+                int32_t cur = std::min(int32_t(4), B - b0);
                 const int8_t* qptr = qx + static_cast<size_t>(b0) * qx_stride;
                 const int32_t* sptr = x_sums + b0;
                 const float* scptr = x_scales + b0;
@@ -2185,7 +2259,7 @@ struct BitLinear {
             return;
         }
         for (int32_t b0 = 0; b0 < B; b0 += 4) {
-            int32_t cur = std::min(4, B - b0);
+            int32_t cur = std::min(int32_t(4), B - b0);
             float deq[4];
             for (int32_t b = 0; b < cur; ++b) deq[b] = x_scales[b0 + b] * w_scale;
             const int8_t* qptr = qx + static_cast<size_t>(b0) * qx_stride;

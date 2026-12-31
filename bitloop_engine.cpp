@@ -1669,6 +1669,15 @@ static SearchResult infer_v5_symbolic(BitLoopModel& model, const ChessBoard& boa
                                 pos_history, puct_ranked, res, tt, stop_flag, max_ms, info_cb);
             }
         }
+    } else {
+        bool fm = false;
+        size_t pick = bitloop::select_fast0_move(board, legal, mv_logits, pos_history, fm);
+        uint16_t ptok = mv_cands[pick];
+        for (size_t i = 0; i < res.ranked_moves.size(); ++i) {
+            if (res.ranked_moves[i].tok_id == ptok) { std::swap(res.ranked_moves[0], res.ranked_moves[i]); break; }
+        }
+        res.pv = {res.ranked_moves[0].move.to_uci()};
+        res.nodes_used = 1;
     }
     ts << " <M> " << res.ranked_moves[0].move.to_uci() << " </thinking>";
     res.thinking_str = ts.str();
