@@ -3183,7 +3183,8 @@ static float ce_loss_only(const std::vector<float>& ew, int32_t D, int32_t V, co
 // Batched forward-only GPU pass reusing DevScratch (B <= ws.B, T <= ws.T).
 static void forward_hidden_batch_gpu(cublasHandle_t cublas, DevModel& model, DevScratch& ws,
                                      const uint16_t* const* tok_ptrs, const uint8_t* const* sq_feat_ptrs,
-                                     const int32_t* r_thinks, int32_t B, int32_t T, std::vector<float>& h_out) {
+                                     const int32_t* r_thinks, int32_t B, int32_t T, std::vector<float>& h_out,
+                                     bool use_fp16 = false, bool last_row_only = false) {
     const auto& cfg = model.cfg;
     const int32_t D = cfg.d_model, V = cfg.vocab_size;
     const int32_t Ta = std::min(T, tok::PHASE_SPLIT_V5), Tb = T - Ta;
@@ -3216,18 +3217,18 @@ static void forward_hidden_batch_gpu(cublasHandle_t cublas, DevModel& model, Dev
                                         model.atk_emb.w, model.def_emb.w, model.pin_emb.w, model.undef_emb.w,
                                         ws.x, B, T, D, V, model.is_gen2 ? 1 : 0, sq_off);
     for (int32_t i = 0; i < cfg.prelude_layers; ++i) {
-        dev_block_fwd(cublas, model.prelude[i], cfg, ws.x, B, T, 0, nullptr, nullptr, nullptr, nullptr, 0, ws.dx_tmp, ws.pre_c[i], ws, true, bp, sq_off, nullptr, 0, false, nullptr);
+        dev_block_fwd(cublas, model.prelude[i], cfg, ws.x, B, T, 0, nullptr, nullptr, nullptr, nullptr, 0, ws.dx_tmp, ws.pre_c[i], ws, true, bp, sq_off, nullptr, 0, use_fp16, nullptr);
         std::swap(ws.x, ws.dx_tmp);
     }
     CUDA_CHECK(cudaMemcpyAsync(ws.e_anchor, ws.x, static_cast<size_t>(BTD) * sizeof(float), cudaMemcpyDeviceToDevice, 0));
-    dev_linear_fwd(cublas, model.w_inject, ws.e_anchor, ws.xe_inj, BT, ws.inj, true, ws, false, nullptr);
+    dev_linear_fwd(cublas, model.w_inject, ws.e_anchor, ws.xe_inj, BT, ws.inj, true, ws, use_fp16, nullptr);
 
     const int32_t TaD = Ta * D, TbD = Tb * D;
     k_copy_slice_2d<<<grid_for(static_cast<int64_t>(B) * TaD), 256>>>(ws.xa_buf, TaD, 0, ws.x, T * D, 0, B, TaD);
     for (int32_t r = 0; r < Ra; ++r) {
         k_add_slice_2d_scaled<<<grid_for(static_cast<int64_t>(B) * TaD), 256>>>(ws.xa_buf, TaD, 0, ws.inj, T * D, 0, B, TaD, scale_a);
         for (int32_t i = 0; i < cfg.core_layers; ++i) {
-            dev_block_fwd(cublas, model.core[i], cfg, ws.xa_buf, B, Ta, 0, nullptr, nullptr, nullptr, nullptr, 0, ws.xa_tmp, ws.core_a_c[r][i], ws, true, bp, sq_off, nullptr, 0, false, nullptr);
+            dev_block_fwd(cublas, model.core[i], cfg, ws.xa_buf, B, Ta, 0, nullptr, nullptr, nullptr, nullptr, 0, ws.xa_tmp, ws.core_a_c[r][i], ws, true, bp, sq_off, nullptr, 0, use_fp16, nullptr);
             std::swap(ws.xa_buf, ws.xa_tmp);
         }
     }
@@ -3244,7 +3245,7 @@ static void forward_hidden_batch_gpu(cublasHandle_t cublas, DevModel& model, Dev
                 const float* si32 = model.core[i].is_gqa ? nullptr : pc.S_hist_f32;
                 const float* kp = model.core[i].is_gqa ? pc.k_rope : nullptr;
                 const float* vp = model.core[i].is_gqa ? pc.v : nullptr;
-                dev_block_fwd(cublas, model.core[i], cfg, ws.xb_in, B, Tb, Ta, si, si32, kp, vp, Ta, ws.xb_tmp, ws.core_b_c[r][i], ws, true, bp, sq_off, ws.d_r_thinks, r, false, nullptr);
+                dev_block_fwd(cublas, model.core[i], cfg, ws.xb_in, B, Tb, Ta, si, si32, kp, vp, Ta, ws.xb_tmp, ws.core_b_c[r][i], ws, true, bp, sq_off, ws.d_r_thinks, r, use_fp16, nullptr);
                 std::swap(ws.xb_in, ws.xb_tmp);
             }
             k_phaseb_commit_fwd<<<grid_for(static_cast<int64_t>(B) * TbD), 256>>>(ws.xb_state, ws.xb_in, ws.d_r_thinks, r, B, TbD);
@@ -3253,12 +3254,18 @@ static void forward_hidden_batch_gpu(cublasHandle_t cublas, DevModel& model, Dev
     }
 
     for (int32_t i = 0; i < cfg.coda_layers; ++i) {
-        dev_block_fwd(cublas, model.coda[i], cfg, ws.x, B, T, 0, nullptr, nullptr, nullptr, nullptr, 0, ws.dx_tmp, ws.coda_c[i], ws, true, bp, sq_off, nullptr, 0, false, nullptr);
+        dev_block_fwd(cublas, model.coda[i], cfg, ws.x, B, T, 0, nullptr, nullptr, nullptr, nullptr, 0, ws.dx_tmp, ws.coda_c[i], ws, true, bp, sq_off, nullptr, 0, use_fp16, nullptr);
         std::swap(ws.x, ws.dx_tmp);
     }
     k_rmsnorm_fwd<<<BT, 256>>>(ws.x, model.final_norm.w, ws.h_final, ws.inv_rms_f, BT, D, cfg.rms_eps);
-    h_out.resize(static_cast<size_t>(BTD));
-    CUDA_CHECK(cudaMemcpyAsync(h_out.data(), ws.h_final, static_cast<size_t>(BTD) * sizeof(float), cudaMemcpyDeviceToHost, 0));
+    if (last_row_only) {
+        k_copy_slice_2d<<<grid_for(static_cast<int64_t>(B) * D), 256>>>(ws.d_last_h, D, 0, ws.h_final, T * D, (T - 1) * D, B, D);
+        h_out.resize(static_cast<size_t>(B) * D);
+        CUDA_CHECK(cudaMemcpyAsync(h_out.data(), ws.d_last_h, static_cast<size_t>(B) * D * sizeof(float), cudaMemcpyDeviceToHost, 0));
+    } else {
+        h_out.resize(static_cast<size_t>(BTD));
+        CUDA_CHECK(cudaMemcpyAsync(h_out.data(), ws.h_final, static_cast<size_t>(BTD) * sizeof(float), cudaMemcpyDeviceToHost, 0));
+    }
     CUDA_CHECK(cudaStreamSynchronize(0));
 }
 
@@ -3808,7 +3815,8 @@ struct RlConfig {
     int32_t sims = 24;
     int32_t max_plies = 140;
     int32_t adjudicate_mat = 8;
-    int32_t updates_per_iter = 100;
+    int32_t tau_plies = 10;
+    int32_t updates_per_iter = 150;
     int32_t batch = 64;
     int32_t replay_cap = 100000;
     int32_t arena_games = 20;
@@ -3891,10 +3899,13 @@ static int run_rl_loop(cublasHandle_t cublas, const RlConfig& rc) {
         out_vals.assign(N, 0.0f);
         for (size_t base = 0; base < N; base += static_cast<size_t>(ws.B)) {
             int32_t bs = static_cast<int32_t>(std::min<size_t>(ws.B, N - base));
+            // Pad tail batch to multiple of 8 so Phase A/B GEMMs stay Tensor Core aligned.
+            int32_t bs_pad = (rc.use_fp16 && ws.B >= 8) ? std::min<int32_t>(ws.B, (bs + 7) & ~7) : bs;
+            if (bs_pad < bs) bs_pad = bs;
             std::vector<uint16_t> seqs(static_cast<size_t>(bs) * tok::D1_TGT_V5);
-            std::vector<const uint16_t*> ptrs(bs);
-            std::vector<const uint8_t*> fptrs(bs);
-            std::vector<int32_t> rths(bs, 2);
+            std::vector<const uint16_t*> ptrs(bs_pad);
+            std::vector<const uint8_t*> fptrs(bs_pad);
+            std::vector<int32_t> rths(bs_pad, 2);
             for (int32_t b = 0; b < bs; ++b) {
                 uint16_t* dst = seqs.data() + static_cast<size_t>(b) * tok::D1_TGT_V5;
                 std::memcpy(dst, in95_ptrs[base + b], tok::IN_LEN_V5 * sizeof(uint16_t));
@@ -3902,9 +3913,10 @@ static int run_rl_loop(cublasHandle_t cublas, const RlConfig& rc) {
                 ptrs[b] = dst;
                 fptrs[b] = feat_ptrs[base + b];
             }
-            cpu_eval::forward_hidden_batch_gpu(cublas, model, ws, ptrs.data(), fptrs.data(), rths.data(), bs, tok::D1_TGT_V5, h_buf);
+            for (int32_t b = bs; b < bs_pad; ++b) { ptrs[b] = ptrs[0]; fptrs[b] = fptrs[0]; }
+            cpu_eval::forward_hidden_batch_gpu(cublas, model, ws, ptrs.data(), fptrs.data(), rths.data(), bs_pad, tok::D1_TGT_V5, h_buf, rc.use_fp16, true);
             for (int32_t b = 0; b < bs; ++b) {
-                const float* hr = h_buf.data() + (static_cast<size_t>(b) * tok::D1_TGT_V5 + (tok::D1_TGT_V5 - 1)) * D;
+                const float* hr = h_buf.data() + static_cast<size_t>(b) * D;
                 const auto& ll = legal_lists[base + b];
                 auto& lg = out_logits[base + b];
                 lg.resize(ll.size());
@@ -3922,14 +3934,15 @@ static int run_rl_loop(cublasHandle_t cublas, const RlConfig& rc) {
 
         // 1. Self-play with current champion EMA weights
         model.load_snapshot_to_dev_w(best_snap);
-        model.refresh_ste(true, false);
+        model.refresh_ste(true, rc.use_fp16);
         sync_host_heads();
         RlEvalBatchFn sp_eval = [&](const std::vector<const uint16_t*>& ip, const std::vector<const uint8_t*>& fp,
                                     const std::vector<std::vector<uint16_t>>& ll, std::vector<std::vector<float>>& ol,
                                     std::vector<float>& ov) { gpu_eval_active(ip, fp, ll, ol, ov); };
         RlGameStats gs;
         rl_run_batched_games(rc.games_per_iter, rc.envs, rc.sims, rc.max_plies, rc.adjudicate_mat,
-                             true, 0.1f, sp_eval, sp_eval, false, rng, &replay, &gs, nullptr);
+                             true, 0.1f, sp_eval, sp_eval, false, rng, &replay, &gs, nullptr, rc.tau_plies);
+        double sp_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_it0).count();
         // Restore live training weights before gradient updates
         for (auto* p : params) CUDA_CHECK(cudaMemcpy(p->w, p->h_w.data(), p->n * sizeof(float), cudaMemcpyHostToDevice));
 
@@ -4005,12 +4018,12 @@ static int run_rl_loop(cublasHandle_t cublas, const RlConfig& rc) {
                 // Compute EMA anchor probs for KL regularization
                 if (rc.kl_beta > 0.0f && use_ema) {
                     for (auto* p : params) std::swap(p->w, p->ema_w);
-                    model.refresh_ste(true, false);
+                    model.refresh_ste(true, rc.use_fp16);
                     CUDA_CHECK(cudaMemcpy(h_emb.data(), model.embed.w, h_emb.size() * sizeof(float), cudaMemcpyDeviceToHost));
-                    cpu_eval::forward_hidden_batch_gpu(cublas, model, ws, tok_ptrs.data(), ft_ptrs.data(), rths.data(), gpu_batch, tok::D1_TGT_V5, h_buf);
+                    cpu_eval::forward_hidden_batch_gpu(cublas, model, ws, tok_ptrs.data(), ft_ptrs.data(), rths.data(), gpu_batch, tok::D1_TGT_V5, h_buf, rc.use_fp16, true);
                     rex.ref_legal_ptrs.resize(gpu_batch, nullptr);
                     for (int32_t b = 0; b < gpu_batch; ++b) if (!llegals[b].empty()) {
-                        const float* hr = h_buf.data() + (static_cast<size_t>(b) * tok::D1_TGT_V5 + (tok::D1_TGT_V5 - 1)) * D;
+                        const float* hr = h_buf.data() + static_cast<size_t>(b) * D;
                         ref_dense[b].resize(llegals[b].size());
                         for (size_t j = 0; j < llegals[b].size(); ++j)
                             ref_dense[b][j] = cpu_eval::dot_f32(h_emb.data() + static_cast<size_t>(llegals[b][j]) * D, hr, D);
@@ -4095,20 +4108,22 @@ static int run_rl_loop(cublasHandle_t cublas, const RlConfig& rc) {
         }
 
         // 4. Symmetric 20-game Arena: candidate vs best_rl
+        auto t_ar0 = std::chrono::steady_clock::now();
         int loaded_side = -1; // 0=cand, 1=best
         auto arena_cand = [&](const std::vector<const uint16_t*>& ip, const std::vector<const uint8_t*>& fp,
                               const std::vector<std::vector<uint16_t>>& ll, std::vector<std::vector<float>>& ol, std::vector<float>& ov) {
-            if (loaded_side != 0) { model.load_snapshot_to_dev_w(cand_snap); model.refresh_ste(true, false); sync_host_heads(); loaded_side = 0; }
+            if (loaded_side != 0) { model.load_snapshot_to_dev_w(cand_snap); model.refresh_ste(true, rc.use_fp16); sync_host_heads(); loaded_side = 0; }
             gpu_eval_active(ip, fp, ll, ol, ov);
         };
         auto arena_best = [&](const std::vector<const uint16_t*>& ip, const std::vector<const uint8_t*>& fp,
                               const std::vector<std::vector<uint16_t>>& ll, std::vector<std::vector<float>>& ol, std::vector<float>& ov) {
-            if (loaded_side != 1) { model.load_snapshot_to_dev_w(best_snap); model.refresh_ste(true, false); sync_host_heads(); loaded_side = 1; }
+            if (loaded_side != 1) { model.load_snapshot_to_dev_w(best_snap); model.refresh_ste(true, rc.use_fp16); sync_host_heads(); loaded_side = 1; }
             gpu_eval_active(ip, fp, ll, ol, ov);
         };
         RlArenaStats as;
         rl_run_batched_games(rc.arena_games, std::min(rc.envs, rc.arena_games), rc.sims, rc.max_plies, rc.adjudicate_mat,
-                             false, 0.05f, arena_cand, arena_best, true, rng, nullptr, nullptr, &as);
+                             false, 0.05f, arena_cand, arena_best, true, rng, nullptr, nullptr, &as, rc.tau_plies);
+        double ar_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_ar0).count();
         double ar_pct = as.score_pct();
         bool promoted = (ar_pct >= 55.0) || (!had_prior_best && it == 1);
         if (promoted) {
@@ -4129,6 +4144,7 @@ static int run_rl_loop(cublasHandle_t cublas, const RlConfig& rc) {
         std::cout << "[RL iter " << it << "/" << (start_iter + rc.iters) << "]"
                   << " games=" << gs.games
                   << " | W/D/L=" << gs.wins_w << "/" << gs.draws << "/" << gs.wins_b
+                  << " (M/A/R=" << gs.mates << "/" << gs.adj << "/" << gs.reps << ")"
                   << " | avg_plies=" << std::fixed << std::setprecision(1) << avg_plies
                   << " | self_refute_rate=" << ref_rate << "%"
                   << " | policy_kl=" << std::setprecision(4) << kl_avg
@@ -4137,7 +4153,7 @@ static int run_rl_loop(cublasHandle_t cublas, const RlConfig& rc) {
                   << " | arena_score=" << ar_pct << "% (" << as.cand_w << "/" << as.draws << "/" << as.cand_l << ")"
                   << " | steps/sec=" << std::setprecision(2) << steps_per_sec
                   << " | replay=" << replay.size()
-                  << " | t=" << std::setprecision(1) << it_sec << "s"
+                  << " | t=" << std::setprecision(1) << it_sec << "s (sp=" << sp_sec << " tr=" << tr_sec << " ar=" << ar_sec << ")"
                   << " | promoted=" << (promoted ? "YES" : "NO") << "\n" << std::flush;
     }
     ws.free_all();
@@ -4185,6 +4201,7 @@ int main(int argc, char** argv) {
             else if (a == "--rl-games" && i + 1 < argc) rcfg.games_per_iter = std::max(2, std::atoi(argv[++i]));
             else if (a == "--rl-sims" && i + 1 < argc) rcfg.sims = std::max(1, std::atoi(argv[++i]));
             else if (a == "--rl-max-plies" && i + 1 < argc) rcfg.max_plies = std::max(16, std::atoi(argv[++i]));
+            else if (a == "--rl-tau-plies" && i + 1 < argc) rcfg.tau_plies = std::max(0, std::atoi(argv[++i]));
             else if (a == "--rl-adjudicate" && i + 1 < argc) rcfg.adjudicate_mat = std::max(2, std::atoi(argv[++i]));
             else if (a == "--rl-updates" && i + 1 < argc) rcfg.updates_per_iter = std::max(1, std::atoi(argv[++i]));
             else if (a == "--rl-replay" && i + 1 < argc) rcfg.replay_cap = std::max(1000, std::atoi(argv[++i]));

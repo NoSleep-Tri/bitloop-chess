@@ -371,6 +371,7 @@ struct RlEnv {
     uint16_t raw_tok = tok::EOS;
     int ply = 0;
     int pending_leaf = -1;
+    bool leaf_queued = false;
     uint16_t leaf_in95[tok::IN_LEN_V5] = {};
     uint8_t leaf_feat64[64] = {};
     std::vector<Move> leaf_legal;
@@ -539,8 +540,13 @@ inline void rl_run_batched_games(int n_games, int n_envs, int sims, int max_plie
                                  const RlEvalBatchFn& cand_eval, const RlEvalBatchFn& best_eval,
                                  bool is_arena, std::mt19937& rng,
                                  RingReplayBuffer* replay,
-                                 RlGameStats* gstats, RlArenaStats* astats) {
+                                 RlGameStats* gstats, RlArenaStats* astats,
+                                 int tau_plies = 10) {
     const int E = std::max(1, std::min(n_envs, n_games));
+    const int n_threads = std::max(1, std::min(E, std::min(16, static_cast<int>(std::thread::hardware_concurrency()))));
+    ThreadPool pool(n_threads);
+    (void)tok::move_vocab();
+    (void)ChessBoard::startpos().zobrist_hash();
     std::vector<RlEnv> envs(E);
     int next_gid = 0;
     const auto& ops = rl_arena_openings();
@@ -630,39 +636,55 @@ inline void rl_run_batched_games(int n_games, int n_envs, int sims, int max_plie
     };
 
     while (true) {
+        pool.run([&](int tid, int nt) {
+            for (int e = tid; e < E; e += nt) {
+                if (envs[e].active) envs[e].legal = envs[e].board.generate_legal();
+            }
+        });
         std::vector<int> act;
+        act.reserve(E);
         for (int e = 0; e < E; ++e) {
-            if (!envs[e].active) continue;
-            RlEnv& env = envs[e];
-            env.legal = env.board.generate_legal();
-            if (env.legal.empty()) {
-                float wz = env.board.in_check(env.board.white_to_move) ? (env.board.white_to_move ? -1.0f : 1.0f) : 0.0f;
-                finish_env(env, wz, "MATE");
-                continue;
+            while (envs[e].active) {
+                RlEnv& env = envs[e];
+                if (env.legal.empty()) {
+                    float wz = env.board.in_check(env.board.white_to_move) ? (env.board.white_to_move ? -1.0f : 1.0f) : 0.0f;
+                    finish_env(env, wz, "MATE");
+                    if (env.active) env.legal = env.board.generate_legal();
+                    continue;
+                }
+                if (env.board.halfmove >= 100 || rl_is_insufficient_material(env.board)) {
+                    finish_env(env, 0.0f, "REP");
+                    if (env.active) env.legal = env.board.generate_legal();
+                    continue;
+                }
+                if (std::count(env.pos_history.begin(), env.pos_history.end(), env.board.zobrist_hash()) >= 3) {
+                    finish_env(env, 0.0f, "REP");
+                    if (env.active) env.legal = env.board.generate_legal();
+                    continue;
+                }
+                if (env.ply >= max_plies) {
+                    int md = env.board.material_diff_stm();
+                    float wz = 0.0f;
+                    if (md >= adjudicate_mat) wz = env.board.white_to_move ? 1.0f : -1.0f;
+                    else if (md <= -adjudicate_mat) wz = env.board.white_to_move ? -1.0f : 1.0f;
+                    finish_env(env, wz, "ADJ");
+                    if (env.active) env.legal = env.board.generate_legal();
+                    continue;
+                }
+                act.push_back(e);
+                break;
             }
-            if (env.board.halfmove >= 100 || rl_is_insufficient_material(env.board)) {
-                finish_env(env, 0.0f, "REP");
-                continue;
-            }
-            if (std::count(env.pos_history.begin(), env.pos_history.end(), env.board.zobrist_hash()) >= 3) {
-                finish_env(env, 0.0f, "REP");
-                continue;
-            }
-            if (env.ply >= max_plies) {
-                int md = env.board.material_diff_stm();
-                float wz = 0.0f;
-                if (md >= adjudicate_mat) wz = env.board.white_to_move ? 1.0f : -1.0f;
-                else if (md <= -adjudicate_mat) wz = env.board.white_to_move ? -1.0f : 1.0f;
-                finish_env(env, wz, "ADJ");
-                continue;
-            }
-            env.legal_toks.resize(env.legal.size());
-            for (size_t i = 0; i < env.legal.size(); ++i) env.legal_toks[i] = tok::move_vocab().encode(env.legal[i].to_uci());
-            env.board.encode_input_v5(tok::ELO_BASE + 6, tok::CLK_OK, env.cur_rep_cnt(), env.last12, env.in95, nullptr);
-            env.board.compute_sq_feat_and_safety(env.feat64, env.safety64);
-            act.push_back(e);
         }
         if (act.empty()) break;
+        pool.run([&](int tid, int nt) {
+            for (size_t k = tid; k < act.size(); k += nt) {
+                RlEnv& env = envs[act[k]];
+                env.legal_toks.resize(env.legal.size());
+                for (size_t i = 0; i < env.legal.size(); ++i) env.legal_toks[i] = tok::move_vocab().encode(env.legal[i].to_uci());
+                env.board.encode_input_v5(tok::ELO_BASE + 6, tok::CLK_OK, env.cur_rep_cnt(), env.last12, env.in95, nullptr);
+                env.board.compute_sq_feat_and_safety(env.feat64, replay ? env.safety64 : nullptr);
+            }
+        });
 
         // 1. Batched root eval across all active envs
         std::vector<const uint16_t*> r_ip;
@@ -678,6 +700,7 @@ inline void rl_run_batched_games(int n_games, int n_envs, int sims, int max_plie
         std::vector<float> r_vals;
         eval_split(act, r_ip, r_fp, r_ll, r_logits, r_vals);
 
+        std::vector<std::vector<float>> root_priors(act.size());
         for (size_t k = 0; k < act.size(); ++k) {
             RlEnv& env = envs[act[k]];
             std::vector<float> probs = r_logits[k];
@@ -687,57 +710,70 @@ inline void rl_run_batched_games(int n_games, int n_envs, int sims, int max_plie
             env.m_raw = env.legal[raw_i];
             env.raw_tok = env.legal_toks[raw_i];
 
-            std::vector<float> puct_p = r_logits[k];
-            rl_softmax_inplace(puct_p, 1.5f);
-            if (use_noise) rl_add_dirichlet_noise(puct_p, 0.3f, 0.25f, rng);
-
-            env.nodes.clear();
-            env.nodes.reserve(static_cast<size_t>(sims * 6 + 16));
-            RlNode root;
-            root.board = env.board;
-            root.last12 = env.last12;
-            root.pos_hash = env.board.zobrist_hash();
-            root.n_legal = static_cast<int>(env.legal.size());
-            root.expanded = true;
-            root.visits = 1;
-            env.nodes.push_back(root);
-            float rep_root = (env.board.material_diff_stm() >= 0) ? -0.15f : 0.0f;
-            auto root_cands = rl_select_candidates(env.board, env.legal, env.legal_toks, puct_p, 6);
-            rl_expand(env, 0, root_cands, rep_root);
+            root_priors[k] = r_logits[k];
+            rl_softmax_inplace(root_priors[k], 1.5f);
+            if (use_noise) rl_add_dirichlet_noise(root_priors[k], 0.3f, 0.25f, rng);
         }
+        pool.run([&](int tid, int nt) {
+            for (size_t k = tid; k < act.size(); k += nt) {
+                RlEnv& env = envs[act[k]];
+                env.nodes.clear();
+                env.nodes.reserve(static_cast<size_t>(sims * 6 + 16));
+                RlNode root;
+                root.board = env.board;
+                root.last12 = env.last12;
+                root.pos_hash = env.board.zobrist_hash();
+                root.n_legal = static_cast<int>(env.legal.size());
+                root.expanded = true;
+                root.visits = 1;
+                env.nodes.push_back(root);
+                float rep_root = (env.board.material_diff_stm() >= 0) ? -0.15f : 0.0f;
+                auto root_cands = rl_select_candidates(env.board, env.legal, env.legal_toks, root_priors[k], 6);
+                rl_expand(env, 0, root_cands, rep_root);
+            }
+        });
 
         // 2. Batched PUCT simulation rounds (1 GPU batch per sim step across all active envs)
         for (int s = 0; s < sims; ++s) {
+            pool.run([&](int tid, int nt) {
+                for (size_t k = tid; k < act.size(); k += nt) {
+                    RlEnv& env = envs[act[k]];
+                    env.leaf_queued = false;
+                    if (env.nodes[0].n_children <= 1) continue;
+                    int cur = rl_select_leaf(env);
+                    RlNode& nd = env.nodes[cur];
+                    if (nd.terminal) { rl_backprop(env.nodes, cur, nd.terminal_val); continue; }
+                    auto lg = nd.board.generate_legal();
+                    nd.n_legal = static_cast<int>(lg.size());
+                    if (lg.empty()) {
+                        nd.terminal = true;
+                        nd.terminal_val = nd.board.in_check(nd.board.white_to_move) ? -(100.0f - float(nd.ply)) : 0.0f;
+                        rl_backprop(env.nodes, cur, nd.terminal_val);
+                        continue;
+                    }
+                    if (nd.board.halfmove >= 100 || rl_is_insufficient_material(nd.board)) {
+                        nd.terminal = true;
+                        nd.terminal_val = 0.0f;
+                        rl_backprop(env.nodes, cur, 0.0f);
+                        continue;
+                    }
+                    env.pending_leaf = cur;
+                    env.leaf_legal = std::move(lg);
+                    env.leaf_toks.resize(env.leaf_legal.size());
+                    for (size_t i = 0; i < env.leaf_legal.size(); ++i) env.leaf_toks[i] = tok::move_vocab().encode(env.leaf_legal[i].to_uci());
+                    int rc = std::min(2, std::max(0, static_cast<int>(std::count(env.pos_history.begin(), env.pos_history.end(), nd.pos_hash)) - 1));
+                    nd.board.encode_input_v5(tok::ELO_BASE + 6, tok::CLK_OK, rc, nd.last12, env.leaf_in95, env.leaf_feat64);
+                    env.leaf_queued = true;
+                }
+            });
             std::vector<int> q_envs;
             std::vector<const uint16_t*> l_ip;
             std::vector<const uint8_t*> l_fp;
             std::vector<std::vector<uint16_t>> l_ll;
+            q_envs.reserve(act.size()); l_ip.reserve(act.size()); l_fp.reserve(act.size()); l_ll.reserve(act.size());
             for (int e : act) {
                 RlEnv& env = envs[e];
-                if (env.nodes[0].n_children <= 1) continue;
-                int cur = rl_select_leaf(env);
-                RlNode& nd = env.nodes[cur];
-                if (nd.terminal) { rl_backprop(env.nodes, cur, nd.terminal_val); continue; }
-                auto lg = nd.board.generate_legal();
-                nd.n_legal = static_cast<int>(lg.size());
-                if (lg.empty()) {
-                    nd.terminal = true;
-                    nd.terminal_val = nd.board.in_check(nd.board.white_to_move) ? -(100.0f - float(nd.ply)) : 0.0f;
-                    rl_backprop(env.nodes, cur, nd.terminal_val);
-                    continue;
-                }
-                if (nd.board.halfmove >= 100 || rl_is_insufficient_material(nd.board)) {
-                    nd.terminal = true;
-                    nd.terminal_val = 0.0f;
-                    rl_backprop(env.nodes, cur, 0.0f);
-                    continue;
-                }
-                env.pending_leaf = cur;
-                env.leaf_legal = std::move(lg);
-                env.leaf_toks.resize(env.leaf_legal.size());
-                for (size_t i = 0; i < env.leaf_legal.size(); ++i) env.leaf_toks[i] = tok::move_vocab().encode(env.leaf_legal[i].to_uci());
-                int rc = std::min(2, std::max(0, static_cast<int>(std::count(env.pos_history.begin(), env.pos_history.end(), nd.pos_hash)) - 1));
-                nd.board.encode_input_v5(tok::ELO_BASE + 6, tok::CLK_OK, rc, nd.last12, env.leaf_in95, env.leaf_feat64);
+                if (!env.leaf_queued) continue;
                 q_envs.push_back(e);
                 l_ip.push_back(env.leaf_in95);
                 l_fp.push_back(env.leaf_feat64);
@@ -747,28 +783,32 @@ inline void rl_run_batched_games(int n_games, int n_envs, int sims, int max_plie
             std::vector<std::vector<float>> l_logits;
             std::vector<float> l_vals;
             eval_split(q_envs, l_ip, l_fp, l_ll, l_logits, l_vals);
-            for (size_t k = 0; k < q_envs.size(); ++k) {
-                RlEnv& env = envs[q_envs[k]];
-                int cur = env.pending_leaf;
-                env.pending_leaf = -1;
-                ChessBoard qb = env.nodes[cur].board;
-                float qm = ChessBoard::qsearch_material(qb, 4, -1e9f, 1e9f);
-                float v_mix = std::max(-0.90f, std::min(0.90f, 0.50f * l_vals[k] + 0.50f * std::tanh(qm / 6.0f)));
-                std::vector<float> cp = l_logits[k];
-                rl_softmax_inplace(cp, 1.5f);
-                auto cands = rl_select_candidates(env.nodes[cur].board, env.leaf_legal, env.leaf_toks, cp, 4);
-                float rep_root = (env.board.material_diff_stm() >= 0) ? -0.15f : 0.0f;
-                rl_expand(env, cur, cands, rep_root);
-                rl_backprop(env.nodes, cur, v_mix);
-            }
+            pool.run([&](int tid, int nt) {
+                for (size_t k = tid; k < q_envs.size(); k += nt) {
+                    RlEnv& env = envs[q_envs[k]];
+                    int cur = env.pending_leaf;
+                    env.pending_leaf = -1;
+                    env.leaf_queued = false;
+                    ChessBoard qb = env.nodes[cur].board;
+                    float qm = ChessBoard::qsearch_material(qb, 4, -1e9f, 1e9f);
+                    float v_mix = std::max(-0.90f, std::min(0.90f, 0.50f * l_vals[k] + 0.50f * std::tanh(qm / 6.0f)));
+                    std::vector<float> cp = l_logits[k];
+                    rl_softmax_inplace(cp, 1.5f);
+                    auto cands = rl_select_candidates(env.nodes[cur].board, env.leaf_legal, env.leaf_toks, cp, 4);
+                    float rep_root = (env.board.material_diff_stm() >= 0) ? -0.15f : 0.0f;
+                    rl_expand(env, cur, cands, rep_root);
+                    rl_backprop(env.nodes, cur, v_mix);
+                }
+            });
         }
 
-        // 3. Pick m_puct (tau=1.0 for first 16 plies, else 0.1) + record online self-critique sample
-        for (int e : act) {
-            RlEnv& env = envs[e];
+        // 3. Pick m_puct (tau=1.0 for first tau_plies plies, else 0.1) + parallel online self-critique
+        std::vector<int> chosen_cs(act.size(), 0);
+        for (size_t k = 0; k < act.size(); ++k) {
+            RlEnv& env = envs[act[k]];
             int fc = env.nodes[0].first_child, nc = env.nodes[0].n_children;
             int chosen_c = fc;
-            float tau = use_noise ? (env.ply < 16 ? 1.0f : 0.1f) : eval_tau;
+            float tau = use_noise ? (env.ply < tau_plies ? 1.0f : 0.1f) : eval_tau;
             std::vector<float> vraw(nc, 0.0f);
             float vsum = 0.0f;
             int mate_c = -1;
@@ -802,43 +842,53 @@ inline void rl_run_batched_games(int n_games, int n_envs, int sims, int max_plie
                     }
                 }
             }
-            Move m_puct = env.nodes[chosen_c].move_from_parent;
-            uint16_t puct_tok = env.nodes[chosen_c].tok_from_parent;
-
-            if (replay) {
-                RlSample s;
-                std::memcpy(s.tokens, env.in95, tok::IN_LEN_V5 * sizeof(uint16_t));
-                std::memcpy(s.sq_feat, env.feat64, 64);
-                std::memcpy(s.sq_safety, env.safety64, 64);
-                // Sparse normalized visit distribution pi_PUCT
-                std::vector<std::pair<float, uint16_t>> vp;
-                vp.reserve(nc);
-                for (int i = 0; i < nc; ++i) {
-                    float pr = (vsum > 0.0f) ? (vraw[i] / vsum) : env.nodes[fc + i].prior;
-                    if (pr > 0.0f) vp.push_back({pr, env.nodes[fc + i].tok_from_parent});
+            chosen_cs[k] = chosen_c;
+        }
+        pool.run([&](int tid, int nt) {
+            for (size_t k = tid; k < act.size(); k += nt) {
+                RlEnv& env = envs[act[k]];
+                int fc = env.nodes[0].first_child, nc = env.nodes[0].n_children;
+                int chosen_c = chosen_cs[k];
+                Move m_puct = env.nodes[chosen_c].move_from_parent;
+                uint16_t puct_tok = env.nodes[chosen_c].tok_from_parent;
+                if (replay) {
+                    RlSample s;
+                    std::memcpy(s.tokens, env.in95, tok::IN_LEN_V5 * sizeof(uint16_t));
+                    std::memcpy(s.sq_feat, env.feat64, 64);
+                    std::memcpy(s.sq_safety, env.safety64, 64);
+                    float vsum = 0.0f;
+                    for (int i = 0; i < nc; ++i) vsum += static_cast<float>(std::max(0, env.nodes[fc + i].visits));
+                    std::vector<std::pair<float, uint16_t>> vp;
+                    vp.reserve(nc);
+                    for (int i = 0; i < nc; ++i) {
+                        float vr = static_cast<float>(std::max(0, env.nodes[fc + i].visits));
+                        float pr = (vsum > 0.0f) ? (vr / vsum) : env.nodes[fc + i].prior;
+                        if (pr > 0.0f) vp.push_back({pr, env.nodes[fc + i].tok_from_parent});
+                    }
+                    std::sort(vp.begin(), vp.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+                    s.n_pi = static_cast<uint8_t>(std::min<size_t>(MAX_RL_PI, vp.size()));
+                    float pnorm = 0.0f;
+                    for (int i = 0; i < s.n_pi; ++i) pnorm += vp[i].first;
+                    for (int i = 0; i < s.n_pi; ++i) {
+                        s.pi_ids[i] = vp[i].second;
+                        s.pi_probs[i] = (pnorm > 0.0f) ? (vp[i].first / pnorm) : (1.0f / static_cast<float>(s.n_pi));
+                    }
+                    rl_fill_self_critique(env.board, env.pos_history, env.legal, env.legal_toks,
+                                          env.m_raw, env.raw_tok, m_puct, puct_tok, s);
+                    env.traj.push_back(s);
                 }
-                std::sort(vp.begin(), vp.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-                s.n_pi = static_cast<uint8_t>(std::min<size_t>(MAX_RL_PI, vp.size()));
-                float pnorm = 0.0f;
-                for (int i = 0; i < s.n_pi; ++i) pnorm += vp[i].first;
-                for (int i = 0; i < s.n_pi; ++i) {
-                    s.pi_ids[i] = vp[i].second;
-                    s.pi_probs[i] = (pnorm > 0.0f) ? (vp[i].first / pnorm) : (1.0f / static_cast<float>(s.n_pi));
-                }
-                rl_fill_self_critique(env.board, env.pos_history, env.legal, env.legal_toks,
-                                      env.m_raw, env.raw_tok, m_puct, puct_tok, s);
-                if (gstats) {
-                    ++gstats->total_samples;
-                    if (s.is_refute) ++gstats->refute_samples;
-                }
-                env.traj.push_back(s);
+                env.board.make_move(m_puct);
+                env.pos_history.push_back(env.board.zobrist_hash());
+                for (int i = 0; i < tok::LAST12_LEN_V5 - 1; ++i) env.last12[i] = env.last12[i + 1];
+                env.last12[tok::LAST12_LEN_V5 - 1] = puct_tok;
+                ++env.ply;
             }
-
-            env.board.make_move(m_puct);
-            env.pos_history.push_back(env.board.zobrist_hash());
-            for (int k = 0; k < tok::LAST12_LEN_V5 - 1; ++k) env.last12[k] = env.last12[k + 1];
-            env.last12[tok::LAST12_LEN_V5 - 1] = puct_tok;
-            ++env.ply;
+        });
+        if (replay && gstats) {
+            for (int e : act) {
+                ++gstats->total_samples;
+                if (envs[e].traj.back().is_refute) ++gstats->refute_samples;
+            }
         }
     }
 }

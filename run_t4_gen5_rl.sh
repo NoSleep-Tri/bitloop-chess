@@ -9,7 +9,13 @@ TAG="data-gen5"
 
 # Self-Play RL: NO .bld / PGN dataset downloaded. Only optional Gen-4 surgery base!
 INIT_ARGS=()
-if [[ "${FROM_SCRATCH:-0}" == "1" ]]; then
+if [[ -n "${RESUME_CKPT:-}" ]]; then
+    if [[ ! -f "$RESUME_CKPT" ]]; then
+        echo "ERROR: RESUME_CKPT not found: $RESUME_CKPT" >&2
+        exit 1
+    fi
+    INIT_ARGS+=(--resume "$RESUME_CKPT")
+elif [[ "${FROM_SCRATCH:-0}" == "1" ]]; then
     INIT_ARGS+=(--from-scratch)
 else
     if [[ ! -f "chess_master_gen4_1bit.bl15t" ]]; then
@@ -45,13 +51,14 @@ echo "=== [2/3] Running CUDA grad-check (incl. RL val_head & soft_policy+KL) ===
 echo "=== [3/3] Running Pure Self-Play RL (0 PGN / 0 .bld, 1-bit BL19) ==="
 ./bitloop_train_cuda --rl \
     "${INIT_ARGS[@]}" \
-    --rl-iters 10 \
+    --rl-iters "${RL_ITERS:-16}" \
     --rl-envs 64 \
     --rl-games 128 \
     --rl-sims 24 \
     --rl-max-plies 140 \
+    --rl-tau-plies "${RL_TAU_PLIES:-10}" \
     --rl-adjudicate 8 \
-    --rl-updates 100 \
+    --rl-updates "${RL_UPDATES:-150}" \
     --rl-replay 100000 \
     --rl-arena 20 \
     --batch 64 \
