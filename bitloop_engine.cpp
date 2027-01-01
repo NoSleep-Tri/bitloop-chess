@@ -870,7 +870,7 @@ struct SearchResult {
     double elapsed_ms = 0.0;
 };
 
-static constexpr float kTpuct = 2.0f;
+static constexpr float kTpuct = PUCT_T;
 static int g_leaf_mode = -1; // -1=auto (BL20->full, BL19->qpos, else legacy), 0=legacy, 1=q, 2=qpos, 3=full
 
 static int parse_leaf_mode(const std::string& s) {
@@ -934,18 +934,6 @@ static bool is_insufficient_material(const ChessBoard& b) {
     return wm == 1 && bm == 1 && wb == 1 && bb == 1 && wbc == bbc;
 }
 
-static float opp_king_edge_dist(const ChessBoard& b) {
-    uint8_t opp_k = b.white_to_move ? P_BK : P_WK;
-    for (int sq = 0; sq < 64; ++sq) {
-        if (b.sq[sq] == opp_k) {
-            int r = sq >> 3, c = sq & 7;
-            int d_edge = std::min(std::min(r, 7 - r), std::min(c, 7 - c));
-            return static_cast<float>(3 - d_edge) / 3.0f; // 0=center, 1=edge
-        }
-    }
-    return 0.0f;
-}
-
 static inline int mvv_lva_score(const ChessBoard& b, const Move& m) {
     return b.mvv_lva_score(m);
 }
@@ -973,7 +961,7 @@ static std::vector<MoveProb> select_puct_candidates(const ChessBoard& board,
     for (size_t c = 0; c < std::min<size_t>(4, caps.size()); ++c) {
         size_t idx = caps[c].second;
         MoveProb mp = all_ranked[idx];
-        mp.prob = std::max(mp.prob, 0.08f);
+        mp.prob = std::max(mp.prob, PUCT_INJ_FLOOR);
         out.push_back(mp);
         used[idx] = 1;
     }
@@ -986,7 +974,7 @@ static std::vector<MoveProb> select_puct_candidates(const ChessBoard& board,
         nb.make_move(all_ranked[i].move);
         if (nb.in_check(nb.white_to_move)) {
             MoveProb mp = all_ranked[i];
-            mp.prob = std::max(mp.prob, 0.08f);
+            mp.prob = std::max(mp.prob, PUCT_INJ_FLOOR);
             out.push_back(mp);
             used[i] = 1;
             ++chk_added;
@@ -1033,51 +1021,6 @@ static int32_t compute_complexity_budget(const std::vector<float>& t_probs,
     return 120;
 }
 
-static int manhattan_king_dist(const ChessBoard& b) {
-    int wk = -1, bk = -1;
-    for (int sq = 0; sq < 64; ++sq) {
-        if (b.sq[sq] == P_WK) wk = sq;
-        else if (b.sq[sq] == P_BK) bk = sq;
-    }
-    if (wk < 0 || bk < 0) return 7;
-    return std::abs((wk >> 3) - (bk >> 3)) + std::abs((wk & 7) - (bk & 7));
-}
-
-static bool find_mate_in_1(const ChessBoard& board, const std::vector<Move>& legal, Move& out) {
-    for (const auto& m : legal) {
-        ChessBoard next = board;
-        next.make_move(m);
-        if (next.in_check(next.white_to_move) && next.generate_legal().empty()) {
-            out = m;
-            return true;
-        }
-    }
-    return false;
-}
-
-static bool find_mate_in_2(const ChessBoard& board, const std::vector<Move>& legal, Move& out) {
-    Move dummy;
-    for (const auto& m1 : legal) {
-        ChessBoard b1 = board;
-        b1.make_move(m1);
-        if (!b1.in_check(b1.white_to_move)) continue; // Ply-1 checks only (<1 ms)
-        auto opp = b1.generate_legal();
-        if (opp.empty()) { out = m1; return true; }
-        bool all_mate = true;
-        for (const auto& m2 : opp) {
-            ChessBoard b2 = b1;
-            b2.make_move(m2);
-            auto l3 = b2.generate_legal();
-            if (!find_mate_in_1(b2, l3, dummy)) {
-                all_mate = false;
-                break;
-            }
-        }
-        if (all_mate) { out = m1; return true; }
-    }
-    return false;
-}
-
 static float eval_expect_from_logits(const std::vector<float>& ev_logits) {
     auto p = softmax_vec(ev_logits);
     float ev = 0.0f;
@@ -1090,6 +1033,7 @@ static float eval_expect_from_logits(const std::vector<float>& ev_logits) {
 struct MctsNode {
     ChessBoard board;
     std::array<uint16_t, 4> last4{};
+    std::array<uint16_t, tok::LAST12_LEN_V5> last12{};
     Move move_from_parent{};
     uint16_t tok_from_parent = 0;
     int parent = -1;
@@ -1246,7 +1190,7 @@ static NodeEval evaluate_node_fast(BitLoopModel& model, const ChessBoard& board,
     }
 
     uint64_t zk = board.zobrist_hash();
-    if (tt) {
+    if (tt && rep_cnt == 0) {
         if (const auto* e = tt->probe(zk)) {
             if (e->n_top > 0) {
                 std::vector<MoveProb> cached;
@@ -1311,12 +1255,14 @@ static NodeEval evaluate_node_fast(BitLoopModel& model, const ChessBoard& board,
     float mat_val = std::tanh(q_mat / 6.0f);
     int eff_mode = (g_leaf_mode >= 0) ? g_leaf_mode : (model.has_val_head ? 3 : (model.is_gen5 ? 2 : 0));
     float vh = (model.is_gen5 && eff_mode == 3 && model.has_val_head) ? model.eval_val_head(h) : 0.0f;
-    float val = model.is_gen5
-        ? eval_leaf_v5_mode(board, q_mat, vh, model.has_val_head, eff_mode)
-        : (0.85f * (0.40f * ev_exp + 0.60f * mat_val));
-    if (q_mat >= 3.0f) val += 0.04f * opp_king_edge_dist(board);
-    if (q_mat >= 5.0f) val += 0.03f * static_cast<float>(14 - manhattan_king_dist(board)) / 14.0f;
-    ne.value = std::max(-0.90f, std::min(0.90f, val));
+    if (model.is_gen5) {
+        ne.value = eval_leaf_v5_mode(board, q_mat, vh, model.has_val_head, eff_mode);
+    } else {
+        float val = 0.85f * (0.40f * ev_exp + 0.60f * mat_val);
+        if (q_mat >= 3.0f) val += 0.04f * opp_king_edge_dist(board);
+        if (q_mat >= 5.0f) val += 0.03f * static_cast<float>(14 - manhattan_king_dist(board)) / 14.0f;
+        ne.value = std::max(-0.90f, std::min(0.90f, val));
+    }
 
     std::vector<uint16_t> mv_cands;
     mv_cands.reserve(legal.size());
@@ -1330,7 +1276,7 @@ static NodeEval evaluate_node_fast(BitLoopModel& model, const ChessBoard& board,
     std::sort(all_ranked.begin(), all_ranked.end(),
               [](const MoveProb& a, const MoveProb& b) { return a.prob > b.prob; });
     ne.top_moves = select_puct_candidates(board, all_ranked, top_k);
-    if (tt && !ne.top_moves.empty()) {
+    if (tt && rep_cnt == 0 && !ne.top_moves.empty()) {
         tt->store(zk, ne.top_moves[0].tok_id, ne.value, 1, static_cast<uint8_t>(std::max(1, 4 - ply)), ne.top_moves);
     }
     return ne;
@@ -1345,15 +1291,18 @@ static void run_puct_search(BitLoopModel& model, const ChessBoard& root_board,
                             ZobristTT* tt = nullptr,
                             const std::atomic<bool>* stop_flag = nullptr,
                             int64_t max_ms = 0,
-                            const InfoCb& info_cb = nullptr) {
-    constexpr float kCpuct = 1.25f;
-    constexpr int kRootK = 6, kChildK = 4;
+                            const InfoCb& info_cb = nullptr,
+                            const std::array<uint16_t, tok::LAST12_LEN_V5>* root_last12 = nullptr) {
+    constexpr float kCpuct = PUCT_CPUCT;
+    constexpr int kRootK = PUCT_ROOT_K, kChildK = PUCT_CHILD_K;
 
     std::vector<MctsNode> nodes;
     nodes.reserve(static_cast<size_t>(budget * 4 + 16));
     MctsNode root;
     root.board = root_board;
     root.last4 = root_last4;
+    if (root_last12) root.last12 = *root_last12;
+    else { root.last12.fill(tok::PAD); for (int i = 0; i < 4; ++i) root.last12[8 + i] = root_last4[i]; }
     root.pos_hash = board_hash(root_board);
     root.n_legal = static_cast<int>(res.ranked_moves.size());
     root.ply = 0;
@@ -1372,7 +1321,7 @@ static void run_puct_search(BitLoopModel& model, const ChessBoard& root_board,
         return cnt >= 2; // 3-fold repetition
     };
 
-    const float rep_val_root = (root_board.material_diff_stm() >= 0) ? -0.15f : 0.0f;
+    const float rep_val_root = (root_board.material_diff_stm() >= 0) ? PUCT_REP_CONTEMPT : 0.0f;
 
     auto expand_from_top = [&](int u_idx, const std::vector<MoveProb>& top_moves) {
         nodes[u_idx].first_child = static_cast<int>(nodes.size());
@@ -1390,6 +1339,9 @@ static void run_puct_search(BitLoopModel& model, const ChessBoard& root_board,
                 ch.terminal_val = (child_ply % 2 == 0) ? rep_val_root : -rep_val_root;
             }
             ch.last4 = {nodes[u_idx].last4[1], nodes[u_idx].last4[2], nodes[u_idx].last4[3], mp.tok_id};
+            ch.last12 = nodes[u_idx].last12;
+            for (int k = 0; k < tok::LAST12_LEN_V5 - 1; ++k) ch.last12[k] = ch.last12[k + 1];
+            ch.last12[tok::LAST12_LEN_V5 - 1] = mp.tok_id;
             ch.move_from_parent = mp.move;
             ch.tok_from_parent = mp.tok_id;
             ch.parent = u_idx;
@@ -1445,8 +1397,14 @@ static void run_puct_search(BitLoopModel& model, const ChessBoard& root_board,
         if (nodes[cur].terminal) {
             leaf_val = nodes[cur].terminal_val;
         } else {
+            int rc = static_cast<int>(std::count(pos_history.begin(), pos_history.end(), nodes[cur].pos_hash));
+            for (int a = nodes[cur].parent; a >= 0; a = nodes[a].parent) {
+                if (nodes[a].pos_hash == nodes[cur].pos_hash) ++rc;
+            }
+            rc = std::min(2, std::max(0, rc - 1));
             NodeEval ne = evaluate_node_fast(model, nodes[cur].board, nodes[cur].last4,
-                                             elo, clk_sec, base_sec, kChildK, nodes[cur].ply, tt);
+                                             elo, clk_sec, base_sec, kChildK, nodes[cur].ply, tt,
+                                             &nodes[cur].last12, rc);
             leaf_val = ne.value;
             nodes[cur].n_legal = ne.n_legal;
             if (ne.terminal) {
@@ -1704,7 +1662,7 @@ static SearchResult infer_v5_symbolic(BitLoopModel& model, const ChessBoard& boa
                 : compute_complexity_budget(flat_t, puct_ranked, board.in_check(board.white_to_move), board.material_diff_stm());
             if (budget > 1 && puct_ranked.size() > 1) {
                 run_puct_search(model, board, last4, elo, clk_sec, base_sec, budget, 0.0f,
-                                pos_history, puct_ranked, res, tt, stop_flag, max_ms, info_cb);
+                                pos_history, puct_ranked, res, tt, stop_flag, max_ms, info_cb, &last12);
             }
         }
     } else {
@@ -2225,39 +2183,7 @@ static int run_match_ab(const std::string& model_path, int n_games, int elo,
     int cached_pair = -1;
     std::vector<Move> pair_opening;
 
-    struct EcoOpening { const char* name; const char* moves; };
-    static constexpr EcoOpening kEco[30] = {
-        {"Italian",       "e2e4 e7e5 g1f3 b8c6 f1c4 f8c5"},
-        {"RuyLopez",      "e2e4 e7e5 g1f3 b8c6 f1b5 a7a6"},
-        {"SicilianOpen",  "e2e4 c7c5 g1f3 d7d6 d2d4 c5d4"},
-        {"French",        "e2e4 e7e6 d2d4 d7d5 b1c3 g8f6"},
-        {"CaroKann",      "e2e4 c7c6 d2d4 d7d5 b1c3 d5e4"},
-        {"QGD",           "d2d4 d7d5 c2c4 e7e6 b1c3 g8f6"},
-        {"KingsIndian",   "d2d4 g8f6 c2c4 g7g6 b1c3 f8g7"},
-        {"English",       "c2c4 e7e5 b1c3 g8f6 g2g3 d7d5"},
-        {"Scandinavian",  "e2e4 d7d5 e4d5 d8d5 b1c3 d5a5"},
-        {"London",        "d2d4 d7d5 g1f3 g8f6 c1f4 c7c5"},
-        {"TwoKnights",    "e2e4 e7e5 g1f3 b8c6 f1c4 g8f6"},
-        {"Petrov",        "e2e4 e7e5 g1f3 g8f6 f3e5 d7d6"},
-        {"Scotch",        "e2e4 e7e5 g1f3 b8c6 d2d4 e5d4"},
-        {"FourKnights",   "e2e4 e7e5 g1f3 b8c6 b1c3 g8f6"},
-        {"Vienna",        "e2e4 e7e5 b1c3 g8f6 f2f4 d7d5"},
-        {"SicilianAccDr", "e2e4 c7c5 g1f3 b8c6 d2d4 c5d4"},
-        {"SicilianKan",   "e2e4 c7c5 g1f3 e7e6 d2d4 c5d4"},
-        {"SicilianAlapin","e2e4 c7c5 c2c3 d7d5 e4d5 d8d5"},
-        {"SicilianClosed","e2e4 c7c5 b1c3 b8c6 g2g3 g7g6"},
-        {"FrenchAdvance", "e2e4 e7e6 d2d4 d7d5 e4e5 c7c5"},
-        {"CaroAdvance",   "e2e4 c7c6 d2d4 d7d5 e4e5 c8f5"},
-        {"Pirc",          "e2e4 d7d6 d2d4 g8f6 b1c3 g7g6"},
-        {"Alekhine",      "e2e4 g8f6 e4e5 f6d5 d2d4 d7d6"},
-        {"Slav",          "d2d4 d7d5 c2c4 c7c6 g1f3 g8f6"},
-        {"QGA",           "d2d4 d7d5 c2c4 d5c4 g1f3 g8f6"},
-        {"NimzoIndian",   "d2d4 g8f6 c2c4 e7e6 b1c3 f8b4"},
-        {"Grunfeld",      "d2d4 g8f6 c2c4 g7g6 b1c3 d7d5"},
-        {"Dutch",         "d2d4 f7f5 g2g3 g8f6 f1g2 e7e6"},
-        {"Reti",          "g1f3 d7d5 c2c4 d5d4 b2b4 c7c5"},
-        {"EnglishSym",    "c2c4 c7c5 b1c3 b8c6 g2g3 g7g6"},
-    };
+    const EcoOpening (&kEco)[30] = kEco30;
     const int n_eco = 30;
     std::string mode_tag = h2h_search ? "(Search)" : "(--no-search)";
     std::cout << "=== " << (h2h ? ("H2H Match: " + model_path + mode_tag + "[" + leaf_mode_name(leaf_m1, model.has_val_head, model.is_gen5) + "]"

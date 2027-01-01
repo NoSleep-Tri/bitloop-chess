@@ -2532,10 +2532,10 @@ struct DevModel {
         return true;
     }
 
-    bool save_bl19(const std::string& path, bool use_ema) const {
+    bool save_bl19_or_20(const std::string& path, bool use_ema, bool include_val) const {
         std::ofstream os(path, std::ios::binary | std::ios::trunc);
         if (!os) return false;
-        const char magic[4] = {'B', 'L', '1', '9'};
+        const char magic[4] = {'B', 'L', include_val ? '2' : '1', include_val ? '0' : '9'};
         os.write(magic, 4);
         os.write(reinterpret_cast<const char*>(&cfg), sizeof(ModelConfig));
         const int32_t V = cfg.vocab_size, D = cfg.d_model;
@@ -2562,8 +2562,14 @@ struct DevModel {
         for (const auto& m : mtp_adapters) m.write_packed_1b(os, use_ema ? m.weight.h_ema : m.weight.h_w);
         write_f32_vec(os, use_ema ? halt_w.h_ema : halt_w.h_w);
         write_f32_vec(os, use_ema ? halt_b.h_ema : halt_b.h_w);
+        if (include_val) {
+            write_f32_vec(os, use_ema ? val_w.h_ema : val_w.h_w);
+            write_f32_vec(os, use_ema ? val_b.h_ema : val_b.h_w);
+        }
         return static_cast<bool>(os);
     }
+    bool save_bl19(const std::string& path, bool use_ema) const { return save_bl19_or_20(path, use_ema, false); }
+    bool save_bl20(const std::string& path, bool use_ema) const { return save_bl19_or_20(path, use_ema, true); }
 
     bool save_ckpt(const std::string& path, int32_t step, uint64_t cursor, float best_val, bool has_ema) {
         pull_all(true, has_ema);
@@ -3819,17 +3825,21 @@ struct RlConfig {
     int32_t updates_per_iter = 150;
     int32_t batch = 64;
     int32_t replay_cap = 100000;
-    int32_t arena_games = 20;
+    int32_t window_iters = 4;
+    int32_t val_warmup_iters = 2;
+    int32_t arena_games = 40;
+    float promote_pct = -1.0f; // <0 => auto: 57.5% (<=40g), 56.7% (>=60g)
     float lr = 1e-4f, min_lr = 2e-5f, ema_decay = 0.995f;
-    float kl_beta = 0.02f, val_wt = 0.50f, feat_drop_p = 0.40f;
+    float kl_beta = 0.05f, val_wt = 0.50f, feat_drop_p = 0.40f;
     float sq_safety_weight = 0.20f, pair_rank_weight = 0.25f, halt_weight = 0.20f;
     float sq_posw_undef = 6.0f, sq_posw_pin = 15.0f, sq_see_w_lose = 6.0f, sq_see_w_win = 6.0f;
     bool use_fp16 = false;
     bool from_scratch = false;
     uint32_t seed = 42;
     std::string init_gen4_path, init_gen5_path, resume_path;
-    std::string best_out = "best_chess_gen5_rl.bl19";
-    std::string ckpt_path = "chess_master_gen5_rl.bl15t";
+    std::string best_out = "best_chess_gen5_rl_v4.bl20";
+    std::string best_ckpt_path = "best_master_gen5_rl_v4.bl15t";
+    std::string ckpt_path = "chess_master_gen5_rl_v4.bl15t";
 };
 
 static int run_rl_loop(cublasHandle_t cublas, const RlConfig& rc) {
@@ -3871,15 +3881,20 @@ static int run_rl_loop(cublasHandle_t cublas, const RlConfig& rc) {
     DevScratch ws;
     ws.alloc(model.cfg, gpu_batch, tok::SEQ_LEN_V5, tok::PHASE_SPLIT_V5, tok::R_PREFILL_V5, 2, true);
     auto params = model.all_params();
-    RingReplayBuffer replay(static_cast<size_t>(rc.replay_cap));
+    RingReplayBuffer replay(static_cast<size_t>(rc.replay_cap), static_cast<size_t>(rc.window_iters));
     std::mt19937 rng(rc.seed);
     std::uniform_real_distribution<float> uf(0.0f, 1.0f);
+
+    const float promote_thresh = (rc.promote_pct > 0.0f) ? rc.promote_pct : (rc.arena_games >= 60 ? 56.66f : 57.5f); // 56.66% => 34.0/60 (56.7%) promotes
+    auto save_best_model = [&](const std::string& path) {
+        const bool is_bl20 = (path.size() >= 5 && path.compare(path.size() - 5, 5, ".bl20") == 0);
+        return is_bl20 ? model.save_bl20(path, use_ema) : model.save_bl19(path, use_ema);
+    };
 
     // Keep champion resident on VRAM as a second DevModel to eliminate Arena weight swaps (~86 MB/call).
     DevModel best_model;
     best_model.init(model.cfg, rc.seed + 1, true);
     std::vector<std::vector<float>> best_snap = model.snapshot_weights_host(use_ema);
-    if (had_prior_best) model.save_bl19(rc.best_out, use_ema);
     std::vector<std::vector<float>> cand_snap;
     std::vector<float> h_buf, h_emb;
     std::vector<float> h_best_vw, h_best_vb, h_best_emb;
@@ -3941,8 +3956,110 @@ static int run_rl_loop(cublasHandle_t cublas, const RlConfig& rc) {
     };
 
     const float beta1 = 0.9f, beta2 = 0.999f, eps = 1e-8f, wd = 0.01f, max_norm = 1.0f;
+
+    // Warmup ONLY val_w/val_b (backbone + policy frozen) using qpos self-play before Arena i1.
+    if (rc.val_warmup_iters > 0 && start_iter == 0) {
+        std::vector<float> w_feats;
+        std::vector<float> w_zs;
+        for (int32_t wi = 1; wi <= rc.val_warmup_iters; ++wi) {
+            auto t_w0 = std::chrono::steady_clock::now();
+            replay.begin_iter(wi - rc.val_warmup_iters - 1);
+            RlEvalBatchFn wu_eval = [&](const std::vector<const uint16_t*>& ip, const std::vector<const uint8_t*>& fp,
+                                        const std::vector<std::vector<uint16_t>>& ll, std::vector<std::vector<float>>& ol,
+                                        std::vector<float>& ov) { gpu_eval_active(best_model, h_best_vw, h_best_vb, h_best_emb, ip, fp, ll, ol, ov); };
+            RlGameStats wgs;
+            rl_run_batched_games(rc.games_per_iter, rc.envs, rc.sims, rc.max_plies, rc.adjudicate_mat,
+                                 true, 0.1f, wu_eval, wu_eval, false, rng, &replay, &wgs, nullptr, rc.tau_plies,
+                                 false, wi - rc.val_warmup_iters - 1);
+            const auto& bk = replay.buckets.back();
+            size_t n_old = w_zs.size();
+            size_t n_add = bk.size();
+            w_feats.resize((n_old + n_add) * D);
+            w_zs.resize(n_old + n_add);
+            for (size_t base = 0; base < n_add; base += static_cast<size_t>(ws.B)) {
+                int32_t bs = static_cast<int32_t>(std::min<size_t>(ws.B, n_add - base));
+                int32_t bs_pad = (rc.use_fp16 && ws.B >= 8) ? std::min<int32_t>(ws.B, (bs + 7) & ~7) : bs;
+                if (bs_pad < bs) bs_pad = bs;
+                std::vector<const uint16_t*> ptrs(bs_pad);
+                std::vector<const uint8_t*> fptrs(bs_pad);
+                std::vector<int32_t> rths(bs_pad, 2);
+                for (int32_t b = 0; b < bs; ++b) { ptrs[b] = bk[base + b].tokens; fptrs[b] = bk[base + b].sq_feat; }
+                for (int32_t b = bs; b < bs_pad; ++b) { ptrs[b] = ptrs[0]; fptrs[b] = fptrs[0]; }
+                cpu_eval::forward_hidden_batch_gpu(cublas, best_model, ws, ptrs.data(), fptrs.data(), rths.data(), bs_pad, tok::D1_TGT_V5, h_buf, rc.use_fp16, true);
+                for (int32_t b = 0; b < bs; ++b) {
+                    std::memcpy(w_feats.data() + (n_old + base + b) * D, h_buf.data() + static_cast<size_t>(b) * D, D * sizeof(float));
+                    w_zs[n_old + base + b] = bk[base + b].z_outcome;
+                }
+            }
+            double w_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_w0).count();
+            std::cout << "[VAL-WARMUP collect " << wi << "/" << rc.val_warmup_iters << "] games=" << wgs.games
+                      << " | W/D/L=" << wgs.wins_w << "/" << wgs.draws << "/" << wgs.wins_b
+                      << " | added=" << n_add << " total=" << w_zs.size() << " | t=" << std::fixed << std::setprecision(1) << w_sec << "s\n" << std::flush;
+        }
+        if (!w_zs.empty()) {
+            auto eval_val_mse = [&](const std::vector<float>& vw, float vb) {
+                double acc = 0.0;
+                for (size_t i = 0; i < w_zs.size(); ++i) {
+                    float v = std::tanh(cpu_eval::dot_f32(vw.data(), w_feats.data() + i * D, D) + vb);
+                    double e = double(v) - double(w_zs[i]);
+                    acc += e * e;
+                }
+                return acc / static_cast<double>(w_zs.size());
+            };
+            std::vector<float> vw = h_best_vw, mw(D, 0.0f), vow(D, 0.0f), gw(D, 0.0f);
+            float vb = h_best_vb[0], mb = 0.0f, vob = 0.0f;
+            double mse_before = eval_val_mse(vw, vb);
+            const int32_t n_wsteps = 200, wb = std::min<int32_t>(128, static_cast<int32_t>(w_zs.size()));
+            std::uniform_int_distribution<size_t> ud(0, w_zs.size() - 1);
+            for (int32_t st = 1; st <= n_wsteps; ++st) {
+                std::fill(gw.begin(), gw.end(), 0.0f);
+                float gb = 0.0f;
+                for (int32_t i = 0; i < wb; ++i) {
+                    size_t idx = ud(rng);
+                    const float* hr = w_feats.data() + idx * D;
+                    float v = std::tanh(cpu_eval::dot_f32(vw.data(), hr, D) + vb);
+                    float dz = (2.0f / static_cast<float>(wb)) * (v - w_zs[idx]) * (1.0f - v * v);
+                    gb += dz;
+                    for (int32_t d = 0; d < D; ++d) gw[d] += dz * hr[d];
+                }
+                float prog_w = float(st - 1) / float(std::max(1, n_wsteps - 1));
+                float wlr = 3e-4f + 0.5f * (3e-3f - 3e-4f) * (1.0f + std::cos(3.14159265f * prog_w));
+                float bc1 = 1.0f - std::pow(beta1, static_cast<float>(st));
+                float bc2 = 1.0f - std::pow(beta2, static_cast<float>(st));
+                for (int32_t d = 0; d < D; ++d) {
+                    mw[d] = beta1 * mw[d] + (1.0f - beta1) * gw[d];
+                    vow[d] = beta2 * vow[d] + (1.0f - beta2) * gw[d] * gw[d];
+                    vw[d] = vw[d] * (1.0f - wlr * wd) - wlr * (mw[d] / bc1) / (std::sqrt(vow[d] / bc2) + eps);
+                }
+                mb = beta1 * mb + (1.0f - beta1) * gb;
+                vob = beta2 * vob + (1.0f - beta2) * gb * gb;
+                vb -= wlr * (mb / bc1) / (std::sqrt(vob / bc2) + eps);
+            }
+            double mse_after = eval_val_mse(vw, vb), vn = 0.0;
+            for (float x : vw) vn += double(x) * double(x);
+            // Sync warmed val_head identically into BOTH candidate model and champion best_model (i0).
+            h_best_vw = vw; h_best_vb[0] = vb;
+            model.val_w.h_w = vw; model.val_w.h_ema = vw;
+            model.val_b.h_w[0] = vb; model.val_b.h_ema[0] = vb;
+            model.val_w.h_m.assign(D, 0.0f); model.val_w.h_v.assign(D, 0.0f);
+            model.val_b.h_m.assign(1, 0.0f); model.val_b.h_v.assign(1, 0.0f);
+            model.val_w.push_to_dev(true); model.val_b.push_to_dev(true);
+            CUDA_CHECK(cudaMemcpy(best_model.val_w.w, vw.data(), D * sizeof(float), cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(best_model.val_w.ema_w, vw.data(), D * sizeof(float), cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(best_model.val_b.w, &vb, sizeof(float), cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(best_model.val_b.ema_w, &vb, sizeof(float), cudaMemcpyHostToDevice));
+            best_snap = model.snapshot_weights_host(use_ema);
+            model.save_bl20("chess_gen5_rl_v4_i0_warmup.bl20", use_ema);
+            std::cout << "[VAL-WARMUP fit] val_loss step0=" << std::fixed << std::setprecision(4) << mse_before
+                      << " -> step" << n_wsteps << "=" << mse_after << " | L2(val_w)=" << std::sqrt(vn)
+                      << " val_b=" << vb << " | saved chess_gen5_rl_v4_i0_warmup.bl20 (EMA synced to Champion i0)\n" << std::flush;
+        }
+    }
+    if (had_prior_best) save_best_model(rc.best_out);
+
     for (int32_t it = start_iter + 1; it <= start_iter + rc.iters; ++it) {
         auto t_it0 = std::chrono::steady_clock::now();
+        replay.begin_iter(it);
 
         // 1. Self-play directly on resident best_model (zero host swap)
         RlEvalBatchFn sp_eval = [&](const std::vector<const uint16_t*>& ip, const std::vector<const uint8_t*>& fp,
@@ -3950,7 +4067,7 @@ static int run_rl_loop(cublasHandle_t cublas, const RlConfig& rc) {
                                     std::vector<float>& ov) { gpu_eval_active(best_model, h_best_vw, h_best_vb, h_best_emb, ip, fp, ll, ol, ov); };
         RlGameStats gs;
         rl_run_batched_games(rc.games_per_iter, rc.envs, rc.sims, rc.max_plies, rc.adjudicate_mat,
-                             true, 0.1f, sp_eval, sp_eval, false, rng, &replay, &gs, nullptr, rc.tau_plies);
+                             true, 0.1f, sp_eval, sp_eval, false, rng, &replay, &gs, nullptr, rc.tau_plies, true, it);
         double sp_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_it0).count();
 
         // 2. K gradient updates from RingReplayBuffer
@@ -4093,12 +4210,12 @@ static int run_rl_loop(cublasHandle_t cublas, const RlConfig& rc) {
                 std::vector<const uint8_t*> fptrs(bs);
                 std::vector<int32_t> rths(bs, 2);
                 for (int32_t b = 0; b < bs; ++b) {
-                    const RlSample& sp = replay.buf[(replay.head + replay.cap - 1 - (base + b)) % replay.cap];
+                    const RlSample& sp = replay.recent(base + b);
                     ptrs[b] = sp.tokens; fptrs[b] = sp.sq_feat;
                 }
                 cpu_eval::forward_hidden_batch_gpu(cublas, model, ws, ptrs.data(), fptrs.data(), rths.data(), bs, tok::IN_LEN_V5, h_buf);
                 for (int32_t b = 0; b < bs; ++b) {
-                    const RlSample& sp = replay.buf[(replay.head + replay.cap - 1 - (base + b)) % replay.cap];
+                    const RlSample& sp = replay.recent(base + b);
                     const float* hb = h_buf.data() + static_cast<size_t>(b) * tok::IN_LEN_V5 * D;
                     for (int32_t sq = 0; sq < 64; ++sq) if (sp.sq_safety[sq] & SQF_OCCUPIED) {
                         const float* hs = hb + static_cast<size_t>(tok::BOARD_OFF_V5 + sq) * D;
@@ -4114,7 +4231,7 @@ static int run_rl_loop(cublasHandle_t cublas, const RlConfig& rc) {
             sq_see_pct = see_occ ? (100.0 * see_ok / see_occ) : 0.0;
         }
 
-        // 4. Symmetric 20-game Arena: dual resident VRAM models (model=cand vs best_model=champ, zero swaps!)
+        // 4. Symmetric ECO-30 Arena: dual resident VRAM models (model=cand vs best_model=champ, zero swaps!)
         auto t_ar0 = std::chrono::steady_clock::now();
         if (replay.size() == 0) model.load_snapshot_to_dev_w(cand_snap);
         model.refresh_ste(true, rc.use_fp16);
@@ -4129,10 +4246,10 @@ static int run_rl_loop(cublasHandle_t cublas, const RlConfig& rc) {
         };
         RlArenaStats as;
         rl_run_batched_games(rc.arena_games, std::min(rc.envs, rc.arena_games), rc.sims, rc.max_plies, rc.adjudicate_mat,
-                             false, 0.05f, arena_cand, arena_best, true, rng, nullptr, nullptr, &as, rc.tau_plies);
+                             false, 0.05f, arena_cand, arena_best, true, rng, nullptr, nullptr, &as, rc.tau_plies, true, it);
         double ar_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_ar0).count();
         double ar_pct = as.score_pct();
-        bool promoted = (ar_pct >= 55.0) || (!had_prior_best && it == 1);
+        bool promoted = (ar_pct >= promote_thresh) || (!had_prior_best && it == 1);
         if (promoted) {
             best_snap = cand_snap;
             best_model.load_snapshot_to_dev_w(best_snap);
@@ -4140,10 +4257,11 @@ static int run_rl_loop(cublasHandle_t cublas, const RlConfig& rc) {
             sync_host_heads(best_model, h_best_vw, h_best_vb, h_best_emb);
             best_arena = static_cast<float>(ar_pct);
             had_prior_best = true;
-            model.save_bl19(rc.best_out, use_ema);
+            save_best_model(rc.best_out);
         }
-        // Restore training weights before saving BLT6 master checkpoint
+        // Restore training weights before saving latest (and promoted champion) BLT6 master checkpoints.
         for (auto* p : params) CUDA_CHECK(cudaMemcpy(p->w, p->h_w.data(), p->n * sizeof(float), cudaMemcpyHostToDevice));
+        if (promoted && !rc.best_ckpt_path.empty()) model.save_ckpt_rl(rc.best_ckpt_path, it, total_steps, best_arena, use_ema);
         if (!rc.ckpt_path.empty()) model.save_ckpt_rl(rc.ckpt_path, it, total_steps, best_arena, use_ema);
 
         double avg_plies = gs.games > 0 ? double(gs.total_plies) / gs.games : 0.0;
@@ -4160,9 +4278,9 @@ static int run_rl_loop(cublasHandle_t cublas, const RlConfig& rc) {
                   << " | policy_kl=" << std::setprecision(4) << kl_avg
                   << " | val_loss=" << vl_avg
                   << " | sq_see=" << std::setprecision(2) << sq_see_pct << "%"
-                  << " | arena_score=" << ar_pct << "% (" << as.cand_w << "/" << as.draws << "/" << as.cand_l << ")"
+                  << " | arena_score=" << ar_pct << "%/" << std::setprecision(1) << promote_thresh << "% (" << as.cand_w << "/" << as.draws << "/" << as.cand_l << ")"
                   << " | steps/sec=" << std::setprecision(2) << steps_per_sec
-                  << " | replay=" << replay.size()
+                  << " | replay=" << replay.size() << "(" << replay.num_buckets() << "it)"
                   << " | t=" << std::setprecision(1) << it_sec << "s (sp=" << sp_sec << " tr=" << tr_sec << " ar=" << ar_sec << ")"
                   << " | promoted=" << (promoted ? "YES" : "NO") << "\n" << std::flush;
     }
@@ -4216,7 +4334,10 @@ int main(int argc, char** argv) {
             else if (a == "--rl-adjudicate" && i + 1 < argc) rcfg.adjudicate_mat = std::max(2, std::atoi(argv[++i]));
             else if (a == "--rl-updates" && i + 1 < argc) rcfg.updates_per_iter = std::max(1, std::atoi(argv[++i]));
             else if (a == "--rl-replay" && i + 1 < argc) rcfg.replay_cap = std::max(1000, std::atoi(argv[++i]));
+            else if (a == "--rl-window-iters" && i + 1 < argc) rcfg.window_iters = std::max(1, std::atoi(argv[++i]));
+            else if (a == "--val-warmup-iters" && i + 1 < argc) rcfg.val_warmup_iters = std::max(0, std::atoi(argv[++i]));
             else if (a == "--rl-arena" && i + 1 < argc) rcfg.arena_games = std::max(2, std::atoi(argv[++i]));
+            else if (a == "--rl-promote-pct" && i + 1 < argc) rcfg.promote_pct = std::strtof(argv[++i], nullptr);
             else if (a == "--batch" && i + 1 < argc) rcfg.batch = std::max(1, std::atoi(argv[++i]));
             else if (a == "--lr" && i + 1 < argc) rcfg.lr = std::strtof(argv[++i], nullptr);
             else if (a == "--min-lr" && i + 1 < argc) rcfg.min_lr = std::strtof(argv[++i], nullptr);
@@ -4232,6 +4353,7 @@ int main(int argc, char** argv) {
             else if (a == "--resume" && i + 1 < argc) rcfg.resume_path = argv[++i];
             else if (a == "--from-scratch") rcfg.from_scratch = true;
             else if (a == "--best-out" && i + 1 < argc) rcfg.best_out = argv[++i];
+            else if (a == "--best-ckpt" && i + 1 < argc) rcfg.best_ckpt_path = argv[++i];
             else if (a == "--ckpt" && i + 1 < argc) rcfg.ckpt_path = argv[++i];
             else if (a == "--fp16") rcfg.use_fp16 = true;
             else if (a == "--seed" && i + 1 < argc) rcfg.seed = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));

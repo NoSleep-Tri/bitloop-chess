@@ -1751,18 +1751,118 @@ inline size_t select_fast0_move(const ChessBoard& board,
     return best_idx;
 }
 
+// Shared PUCT constants, ECO-30 openings, mate solvers & leaf eval (bitloop_engine + rl_engine).
+inline constexpr float PUCT_T = 2.0f;
+inline constexpr float PUCT_CPUCT = 1.25f;
+inline constexpr int PUCT_ROOT_K = 6;
+inline constexpr int PUCT_CHILD_K = 4;
+inline constexpr float PUCT_INJ_FLOOR = 0.08f;
+inline constexpr float PUCT_REP_CONTEMPT = -0.15f;
+
+struct EcoOpening { const char* name; const char* moves; };
+inline constexpr EcoOpening kEco30[30] = {
+    {"Italian",        "e2e4 e7e5 g1f3 b8c6 f1c4 f8c5"},
+    {"RuyLopez",       "e2e4 e7e5 g1f3 b8c6 f1b5 a7a6"},
+    {"SicilianOpen",   "e2e4 c7c5 g1f3 d7d6 d2d4 c5d4"},
+    {"French",         "e2e4 e7e6 d2d4 d7d5 b1c3 g8f6"},
+    {"CaroKann",       "e2e4 c7c6 d2d4 d7d5 b1c3 d5e4"},
+    {"QGD",            "d2d4 d7d5 c2c4 e7e6 b1c3 g8f6"},
+    {"KingsIndian",    "d2d4 g8f6 c2c4 g7g6 b1c3 f8g7"},
+    {"English",        "c2c4 e7e5 b1c3 g8f6 g2g3 d7d5"},
+    {"Scandinavian",   "e2e4 d7d5 e4d5 d8d5 b1c3 d5a5"},
+    {"London",         "d2d4 d7d5 g1f3 g8f6 c1f4 c7c5"},
+    {"TwoKnights",     "e2e4 e7e5 g1f3 b8c6 f1c4 g8f6"},
+    {"Petrov",         "e2e4 e7e5 g1f3 g8f6 f3e5 d7d6"},
+    {"Scotch",         "e2e4 e7e5 g1f3 b8c6 d2d4 e5d4"},
+    {"FourKnights",    "e2e4 e7e5 g1f3 b8c6 b1c3 g8f6"},
+    {"Vienna",         "e2e4 e7e5 b1c3 g8f6 f2f4 d7d5"},
+    {"SicilianAccDr",  "e2e4 c7c5 g1f3 b8c6 d2d4 c5d4"},
+    {"SicilianKan",    "e2e4 c7c5 g1f3 e7e6 d2d4 c5d4"},
+    {"SicilianAlapin", "e2e4 c7c5 c2c3 d7d5 e4d5 d8d5"},
+    {"SicilianClosed", "e2e4 c7c5 b1c3 b8c6 g2g3 g7g6"},
+    {"FrenchAdvance",  "e2e4 e7e6 d2d4 d7d5 e4e5 c7c5"},
+    {"CaroAdvance",    "e2e4 c7c6 d2d4 d7d5 e4e5 c8f5"},
+    {"Pirc",           "e2e4 d7d6 d2d4 g8f6 b1c3 g7g6"},
+    {"Alekhine",       "e2e4 g8f6 e4e5 f6d5 d2d4 d7d6"},
+    {"Slav",           "d2d4 d7d5 c2c4 c7c6 g1f3 g8f6"},
+    {"QGA",            "d2d4 d7d5 c2c4 d5c4 g1f3 g8f6"},
+    {"NimzoIndian",    "d2d4 g8f6 c2c4 e7e6 b1c3 f8b4"},
+    {"Grunfeld",       "d2d4 g8f6 c2c4 g7g6 b1c3 d7d5"},
+    {"Dutch",          "d2d4 f7f5 g2g3 g8f6 f1g2 e7e6"},
+    {"Reti",           "g1f3 d7d5 c2c4 d5d4 b2b4 c7c5"},
+    {"EnglishSym",     "c2c4 c7c5 b1c3 b8c6 g2g3 g7g6"},
+};
+
+inline float opp_king_edge_dist(const ChessBoard& b) {
+    uint8_t opp_k = b.white_to_move ? P_BK : P_WK;
+    for (int sq = 0; sq < 64; ++sq) {
+        if (b.sq[sq] == opp_k) {
+            int r = sq >> 3, c = sq & 7;
+            int d_edge = std::min(std::min(r, 7 - r), std::min(c, 7 - c));
+            return static_cast<float>(3 - d_edge) / 3.0f;
+        }
+    }
+    return 0.0f;
+}
+
+inline int manhattan_king_dist(const ChessBoard& b) {
+    int wk = -1, bk = -1;
+    for (int sq = 0; sq < 64; ++sq) {
+        if (b.sq[sq] == P_WK) wk = sq;
+        else if (b.sq[sq] == P_BK) bk = sq;
+    }
+    if (wk < 0 || bk < 0) return 7;
+    return std::abs((wk >> 3) - (bk >> 3)) + std::abs((wk & 7) - (bk & 7));
+}
+
+inline bool find_mate_in_1(const ChessBoard& board, const std::vector<Move>& legal, Move& out) {
+    for (const auto& m : legal) {
+        ChessBoard next = board;
+        next.make_move(m);
+        if (next.in_check(next.white_to_move) && next.generate_legal().empty()) {
+            out = m;
+            return true;
+        }
+    }
+    return false;
+}
+
+inline bool find_mate_in_2(const ChessBoard& board, const std::vector<Move>& legal, Move& out) {
+    Move dummy;
+    for (const auto& m1 : legal) {
+        ChessBoard b1 = board;
+        b1.make_move(m1);
+        if (!b1.in_check(b1.white_to_move)) continue;
+        auto opp = b1.generate_legal();
+        if (opp.empty()) { out = m1; return true; }
+        bool all_mate = true;
+        for (const auto& m2 : opp) {
+            ChessBoard b2 = b1;
+            b2.make_move(m2);
+            auto l3 = b2.generate_legal();
+            if (!find_mate_in_1(b2, l3, dummy)) { all_mate = false; break; }
+        }
+        if (all_mate) { out = m1; return true; }
+    }
+    return false;
+}
+
 // Shared leaf eval blending for Gen-5 BL19/BL20 (mode: 0=legacy, 1=q, 2=qpos, 3=full).
 inline float eval_leaf_v5_mode(const ChessBoard& board, float q_mat, float val_head, bool has_val_head, int mode) {
     float qv = std::tanh(q_mat / 6.0f);
-    if (mode == 1) return std::max(-0.90f, std::min(0.90f, qv));
-    float pv = std::tanh(static_cast<float>(board.positional_eval_cp()) / 400.0f);
-    if (mode == 3 && has_val_head) {
-        return std::max(-0.90f, std::min(0.90f, 0.45f * val_head + 0.40f * qv + 0.15f * pv));
+    float val = 0.0f;
+    if (mode == 1) {
+        val = qv;
+    } else if (mode == 0) {
+        val = 0.85f * qv;
+    } else {
+        float pv = std::tanh(static_cast<float>(board.positional_eval_cp()) / 400.0f);
+        if (mode == 3 && has_val_head) val = 0.30f * val_head + 0.50f * qv + 0.20f * pv;
+        else val = 0.73f * qv + 0.27f * pv;
     }
-    if (mode == 2 || mode == 3) {
-        return std::max(-0.90f, std::min(0.90f, 0.73f * qv + 0.27f * pv));
-    }
-    return 0.85f * qv;
+    if (q_mat >= 3.0f) val += 0.04f * opp_king_edge_dist(board);
+    if (q_mat >= 5.0f) val += 0.03f * static_cast<float>(14 - manhattan_king_dist(board)) / 14.0f;
+    return std::max(-0.90f, std::min(0.90f, val));
 }
 
 class ThreadPool {

@@ -7,7 +7,7 @@ export CUDA_VISIBLE_DEVICES=0
 REPO="NoSleep-Tri/bitloop-chess"
 TAG="data-gen5"
 
-# Self-Play RL v3: NO .bld / PGN dataset. Defaults to --init-gen5 (chess_master_gen5_1bit.bl15t).
+# Self-Play RL v4: NO .bld / PGN dataset. Defaults to --init-gen5 (chess_master_gen5_1bit.bl15t).
 INIT_ARGS=()
 if [[ -n "${RESUME_CKPT:-}" ]]; then
     if [[ ! -f "$RESUME_CKPT" ]]; then
@@ -55,7 +55,12 @@ nvcc -O3 -std=c++17 \
 echo "=== [2/3] Running CUDA grad-check (incl. RL val_head & soft_policy+KL) ==="
 ./bitloop_train_cuda --grad-check --label-smooth 0.05
 
-echo "=== [3/3] Running Pure Self-Play RL (0 PGN / 0 .bld, 1-bit BL19) ==="
+PROMOTE_ARGS=()
+if [[ -n "${RL_PROMOTE_PCT:-}" ]]; then
+    PROMOTE_ARGS+=(--rl-promote-pct "$RL_PROMOTE_PCT")
+fi
+
+echo "=== [3/3] Running Pure Self-Play RL v4 (0 PGN / 0 .bld, 1-bit BL20) ==="
 ./bitloop_train_cuda --rl \
     "${INIT_ARGS[@]}" \
     --rl-iters "${RL_ITERS:-16}" \
@@ -67,7 +72,10 @@ echo "=== [3/3] Running Pure Self-Play RL (0 PGN / 0 .bld, 1-bit BL19) ==="
     --rl-adjudicate 8 \
     --rl-updates "${RL_UPDATES:-150}" \
     --rl-replay 100000 \
-    --rl-arena 20 \
+    --rl-window-iters "${RL_WINDOW_ITERS:-4}" \
+    --val-warmup-iters "${VAL_WARMUP_ITERS:-2}" \
+    --rl-arena "${RL_ARENA:-60}" \
+    "${PROMOTE_ARGS[@]}" \
     --batch 64 \
     --lr 1e-4 \
     --min-lr 2e-5 \
@@ -79,5 +87,6 @@ echo "=== [3/3] Running Pure Self-Play RL (0 PGN / 0 .bld, 1-bit BL19) ==="
     --pair-rank-weight 0.25 \
     --halt-weight 0.20 \
     --fp16 \
-    --best-out best_chess_gen5_rl.bl19 \
-    --ckpt chess_master_gen5_rl.bl15t
+    --best-out best_chess_gen5_rl_v4.bl20 \
+    --best-ckpt best_master_gen5_rl_v4.bl15t \
+    --ckpt chess_master_gen5_rl_v4.bl15t
