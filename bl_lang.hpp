@@ -1751,6 +1751,20 @@ inline size_t select_fast0_move(const ChessBoard& board,
     return best_idx;
 }
 
+// Shared leaf eval blending for Gen-5 BL19/BL20 (mode: 0=legacy, 1=q, 2=qpos, 3=full).
+inline float eval_leaf_v5_mode(const ChessBoard& board, float q_mat, float val_head, bool has_val_head, int mode) {
+    float qv = std::tanh(q_mat / 6.0f);
+    if (mode == 1) return std::max(-0.90f, std::min(0.90f, qv));
+    float pv = std::tanh(static_cast<float>(board.positional_eval_cp()) / 400.0f);
+    if (mode == 3 && has_val_head) {
+        return std::max(-0.90f, std::min(0.90f, 0.45f * val_head + 0.40f * qv + 0.15f * pv));
+    }
+    if (mode == 2 || mode == 3) {
+        return std::max(-0.90f, std::min(0.90f, 0.73f * qv + 0.27f * pv));
+    }
+    return 0.85f * qv;
+}
+
 class ThreadPool {
 public:
     explicit ThreadPool(int n_threads = 1) { init(n_threads); }

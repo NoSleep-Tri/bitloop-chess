@@ -272,6 +272,9 @@ struct Bl19Runner {
     const float* final_norm = nullptr;
     const float* halt_w = nullptr;
     float halt_b = 0.0f;
+    bool has_val_head = false;
+    const float* val_w = nullptr;
+    float val_b = 0.0f;
     Mat1B w_inject{};
     std::vector<Block1B> prelude, core, coda;
 
@@ -327,6 +330,7 @@ struct Bl19Runner {
         free16(buf_sram);   buf_sram = nullptr;
         prelude.clear(); core.clear(); coda.clear();
         pre_gla.clear(); coda_gla.clear(); core_gla.clear(); core_k.clear(); core_v.clear();
+        has_val_head = false; val_w = nullptr; val_b = 0.0f;
         mem = {};
     }
 
@@ -339,7 +343,9 @@ struct Bl19Runner {
 
         BlobReader r{blob, blob_len, 0};
         char magic[4] = {};
-        if (!r.read_raw(magic, 4) || std::memcmp(magic, "BL19", 4) != 0) return false;
+        if (!r.read_raw(magic, 4)) return false;
+        const bool is_bl20 = (std::memcmp(magic, "BL20", 4) == 0);
+        if (!is_bl20 && std::memcmp(magic, "BL19", 4) != 0) return false;
         if (!r.read_val(cfg)) return false;
         if (cfg.vocab_size <= 0 || cfg.d_model <= 0 || cfg.d_ff <= 0 || cfg.n_heads <= 0 ||
             cfg.n_kv_heads <= 0 || cfg.d_model % cfg.n_heads != 0 ||
@@ -395,7 +401,7 @@ struct Bl19Runner {
             return r.skip(ms.packed_sz);
         };
 
-        F32SliceSpec s_rank, s_file, s_atk, s_def, s_pin, s_undef, s_final, s_haltw, s_haltb;
+        F32SliceSpec s_rank, s_file, s_atk, s_def, s_pin, s_undef, s_final, s_haltw, s_haltb, s_valw, s_valb;
         if (!scan_f32(static_cast<size_t>(8) * D, s_rank) ||
             !scan_f32(static_cast<size_t>(8) * D, s_file) ||
             !scan_f32(static_cast<size_t>(5) * D, s_atk) ||
@@ -438,6 +444,7 @@ struct Bl19Runner {
             if (!r.skip(static_cast<size_t>(sz))) return false;
         }
         if (!scan_f32(D, s_haltw) || !scan_f32(1, s_haltb)) return false;
+        if (is_bl20 && (!scan_f32(D, s_valw) || !scan_f32(1, s_valb))) return false;
 
         buf_embed = static_cast<uint8_t*>(alloc16(emb_bytes, true));
         buf_packed = static_cast<uint8_t*>(alloc16(total_packed, true));
@@ -507,6 +514,11 @@ struct Bl19Runner {
         final_norm = copy_f32(s_final);
         halt_w = copy_f32(s_haltw);
         halt_b = copy_f32(s_haltb)[0];
+        if (is_bl20) {
+            val_w = copy_f32(s_valw);
+            val_b = copy_f32(s_valb)[0];
+            has_val_head = true;
+        }
 
         const int32_t Hd = cfg.head_dim();
         const size_t gla_elems = static_cast<size_t>(H) * Hd * Hd;
@@ -980,6 +992,13 @@ struct Bl19Runner {
         float z = halt_b;
         for (int32_t i = 0; i < cfg.d_model; ++i) z += halt_w[i] * h[i];
         return bitloop::sigmoid(z);
+    }
+
+    float eval_val_head(const float* h) const {
+        if (!has_val_head || !val_w) return 0.0f;
+        float z = val_b;
+        for (int32_t i = 0; i < cfg.d_model; ++i) z += val_w[i] * h[i];
+        return std::tanh(z);
     }
 
     void score_candidates(const float* h, const std::vector<uint16_t>& cands, std::vector<float>& out) const {

@@ -176,11 +176,14 @@ struct BitLoopModel {
     bool is_gen2 = false;
     bool is_gen3 = false;
     bool is_gen5 = false;
-    std::vector<float> rank_emb; // [8 * d_model] for Gen-2/Gen-3/Gen-5 (BL16/BL18/BL19)
-    std::vector<float> file_emb; // [8 * d_model] for Gen-2/Gen-3/Gen-5
-    std::vector<float> atk_emb, def_emb, pin_emb, undef_emb; // Gen-5 (BL19)
+    bool has_val_head = false;
+    std::vector<float> rank_emb; // [8 * d_model] for Gen-2/Gen-3/Gen-5 (BL16/BL18/BL19/BL20)
+    std::vector<float> file_emb; // [8 * d_model] for Gen-2/Gen-3/Gen-5/BL20
+    std::vector<float> atk_emb, def_emb, pin_emb, undef_emb; // Gen-5 (BL19/BL20)
     std::vector<float> halt_w; // Gen-5 p_halt [d_model]
     float halt_b = 0.0f;
+    std::vector<float> val_w;  // BL20 RL Value Head [d_model]
+    float val_b = 0.0f;
     AlignedVec<int8_t> embed_q8;
     std::vector<float> embed_scales;
     std::vector<HybridBlock> prelude, core, coda;
@@ -246,10 +249,11 @@ struct BitLoopModel {
         if (!is) return false;
         char magic[4] = {};
         if (!is.read(magic, 4)) return false;
-        if (std::memcmp(magic, "BL15", 4) == 0) { is_gen2 = false; is_gen3 = false; is_gen5 = false; }
-        else if (std::memcmp(magic, "BL16", 4) == 0) { is_gen2 = true; is_gen3 = false; is_gen5 = false; }
-        else if (std::memcmp(magic, "BL18", 4) == 0) { is_gen2 = true; is_gen3 = true; is_gen5 = false; }
-        else if (std::memcmp(magic, "BL19", 4) == 0) { is_gen2 = true; is_gen3 = true; is_gen5 = true; }
+        if (std::memcmp(magic, "BL15", 4) == 0) { is_gen2 = false; is_gen3 = false; is_gen5 = false; has_val_head = false; }
+        else if (std::memcmp(magic, "BL16", 4) == 0) { is_gen2 = true; is_gen3 = false; is_gen5 = false; has_val_head = false; }
+        else if (std::memcmp(magic, "BL18", 4) == 0) { is_gen2 = true; is_gen3 = true; is_gen5 = false; has_val_head = false; }
+        else if (std::memcmp(magic, "BL19", 4) == 0) { is_gen2 = true; is_gen3 = true; is_gen5 = true; has_val_head = false; }
+        else if (std::memcmp(magic, "BL20", 4) == 0) { is_gen2 = true; is_gen3 = true; is_gen5 = true; has_val_head = true; }
         else return false;
         if (!is.read(reinterpret_cast<char*>(&cfg), sizeof(ModelConfig))) return false;
         if (cfg.vocab_size <= 0 || cfg.d_model <= 0 || cfg.d_ff <= 0 || cfg.n_heads <= 0 ||
@@ -314,6 +318,15 @@ struct BitLoopModel {
         } else {
             halt_w.clear();
             halt_b = 0.0f;
+        }
+        if (has_val_head) {
+            std::vector<float> vb_vec;
+            if (!read_f32_vec(is, val_w) || !read_f32_vec(is, vb_vec)) return false;
+            if (val_w.size() != static_cast<size_t>(cfg.d_model) || vb_vec.size() != 1) return false;
+            val_b = vb_vec[0];
+        } else {
+            val_w.clear();
+            val_b = 0.0f;
         }
 
         allocate_states();
@@ -774,6 +787,13 @@ struct BitLoopModel {
         return sigmoid(z);
     }
 
+    float eval_val_head(const float* h) const {
+        if (!has_val_head || val_w.empty()) return 0.0f;
+        float z = val_b;
+        for (int32_t i = 0; i < cfg.d_model; ++i) z += val_w[i] * h[i];
+        return std::tanh(z);
+    }
+
     struct PrefixSnap {
         std::vector<LayerState> pre, coda;
         std::vector<std::vector<LayerState>> core;
@@ -851,6 +871,20 @@ struct SearchResult {
 };
 
 static constexpr float kTpuct = 2.0f;
+static int g_leaf_mode = -1; // -1=auto (BL20->full, BL19->qpos, else legacy), 0=legacy, 1=q, 2=qpos, 3=full
+
+static int parse_leaf_mode(const std::string& s) {
+    if (s == "legacy") return 0;
+    if (s == "q") return 1;
+    if (s == "qpos") return 2;
+    if (s == "full") return 3;
+    return -1;
+}
+static const char* leaf_mode_name(int m, bool has_vh, bool is_g5 = false) {
+    if (m < 0) return has_vh ? "full" : (is_g5 ? "qpos" : "legacy");
+    static constexpr const char* kN[4] = {"legacy", "q", "qpos", "full"};
+    return kN[std::max(0, std::min(3, m))];
+}
 
 static std::vector<float> softmax_vec(const std::vector<float>& logits, float temp = 1.0f) {
     float mx = -1e30f;
@@ -1275,10 +1309,14 @@ static NodeEval evaluate_node_fast(BitLoopModel& model, const ChessBoard& board,
     ChessBoard qb = board;
     float q_mat = qsearch_material(qb, 4, -1e9f, 1e9f);
     float mat_val = std::tanh(q_mat / 6.0f);
-    float val = model.is_gen5 ? (0.85f * mat_val) : (0.85f * (0.40f * ev_exp + 0.60f * mat_val));
+    int eff_mode = (g_leaf_mode >= 0) ? g_leaf_mode : (model.has_val_head ? 3 : (model.is_gen5 ? 2 : 0));
+    float vh = (model.is_gen5 && eff_mode == 3 && model.has_val_head) ? model.eval_val_head(h) : 0.0f;
+    float val = model.is_gen5
+        ? eval_leaf_v5_mode(board, q_mat, vh, model.has_val_head, eff_mode)
+        : (0.85f * (0.40f * ev_exp + 0.60f * mat_val));
     if (q_mat >= 3.0f) val += 0.04f * opp_king_edge_dist(board);
     if (q_mat >= 5.0f) val += 0.03f * static_cast<float>(14 - manhattan_king_dist(board)) / 14.0f;
-    ne.value = std::max(-0.85f, std::min(0.85f, val));
+    ne.value = std::max(-0.90f, std::min(0.90f, val));
 
     std::vector<uint16_t> mv_cands;
     mv_cands.reserve(legal.size());
@@ -2157,7 +2195,9 @@ static int run_uci(const std::string& model_path, int elo, bool human_pacing, bo
 
 static int run_match_ab(const std::string& model_path, int n_games, int elo,
                         const std::string& opp_path = "", bool h2h_search = true,
-                        int32_t fixed_nodes = 0, int max_plies = 120) {
+                        int32_t fixed_nodes = 0, int max_plies = 120,
+                        int leaf_m1 = -1, int leaf_m2 = -1,
+                        int game_start = 0, int game_end = -1) {
     const bool h2h = !opp_path.empty();
     const int32_t nt = h2h ? 1 : 4; // Avoid two spin-barrier pools contending on 4 P-cores
     BitLoopModel model, opp_model;
@@ -2170,6 +2210,7 @@ static int run_match_ab(const std::string& model_path, int n_games, int elo,
         return 1;
     }
     int wins = 0, draws = 0, losses = 0;
+    int ww = 0, wd = 0, wl = 0, bw = 0, bd = 0, bl = 0;
     int mates = 0, stales = 0, threefolds = 0, fifty = 0, insuff = 0, limits = 0;
     double limit_mat_sum = 0.0;
     double search_ms = 0.0, nosearch_ms = 0.0;
@@ -2185,7 +2226,7 @@ static int run_match_ab(const std::string& model_path, int n_games, int elo,
     std::vector<Move> pair_opening;
 
     struct EcoOpening { const char* name; const char* moves; };
-    static constexpr EcoOpening kEco[10] = {
+    static constexpr EcoOpening kEco[30] = {
         {"Italian",       "e2e4 e7e5 g1f3 b8c6 f1c4 f8c5"},
         {"RuyLopez",      "e2e4 e7e5 g1f3 b8c6 f1b5 a7a6"},
         {"SicilianOpen",  "e2e4 c7c5 g1f3 d7d6 d2d4 c5d4"},
@@ -2196,22 +2237,45 @@ static int run_match_ab(const std::string& model_path, int n_games, int elo,
         {"English",       "c2c4 e7e5 b1c3 g8f6 g2g3 d7d5"},
         {"Scandinavian",  "e2e4 d7d5 e4d5 d8d5 b1c3 d5a5"},
         {"London",        "d2d4 d7d5 g1f3 g8f6 c1f4 c7c5"},
+        {"TwoKnights",    "e2e4 e7e5 g1f3 b8c6 f1c4 g8f6"},
+        {"Petrov",        "e2e4 e7e5 g1f3 g8f6 f3e5 d7d6"},
+        {"Scotch",        "e2e4 e7e5 g1f3 b8c6 d2d4 e5d4"},
+        {"FourKnights",   "e2e4 e7e5 g1f3 b8c6 b1c3 g8f6"},
+        {"Vienna",        "e2e4 e7e5 b1c3 g8f6 f2f4 d7d5"},
+        {"SicilianAccDr", "e2e4 c7c5 g1f3 b8c6 d2d4 c5d4"},
+        {"SicilianKan",   "e2e4 c7c5 g1f3 e7e6 d2d4 c5d4"},
+        {"SicilianAlapin","e2e4 c7c5 c2c3 d7d5 e4d5 d8d5"},
+        {"SicilianClosed","e2e4 c7c5 b1c3 b8c6 g2g3 g7g6"},
+        {"FrenchAdvance", "e2e4 e7e6 d2d4 d7d5 e4e5 c7c5"},
+        {"CaroAdvance",   "e2e4 c7c6 d2d4 d7d5 e4e5 c8f5"},
+        {"Pirc",          "e2e4 d7d6 d2d4 g8f6 b1c3 g7g6"},
+        {"Alekhine",      "e2e4 g8f6 e4e5 f6d5 d2d4 d7d6"},
+        {"Slav",          "d2d4 d7d5 c2c4 c7c6 g1f3 g8f6"},
+        {"QGA",           "d2d4 d7d5 c2c4 d5c4 g1f3 g8f6"},
+        {"NimzoIndian",   "d2d4 g8f6 c2c4 e7e6 b1c3 f8b4"},
+        {"Grunfeld",      "d2d4 g8f6 c2c4 g7g6 b1c3 d7d5"},
+        {"Dutch",         "d2d4 f7f5 g2g3 g8f6 f1g2 e7e6"},
+        {"Reti",          "g1f3 d7d5 c2c4 d5d4 b2b4 c7c5"},
+        {"EnglishSym",    "c2c4 c7c5 b1c3 b8c6 g2g3 g7g6"},
     };
-
+    const int n_eco = 30;
     std::string mode_tag = h2h_search ? "(Search)" : "(--no-search)";
-    std::cout << "=== " << (h2h ? ("H2H Match: " + model_path + mode_tag + " vs " + opp_path + mode_tag)
+    std::cout << "=== " << (h2h ? ("H2H Match: " + model_path + mode_tag + "[" + leaf_mode_name(leaf_m1, model.has_val_head, model.is_gen5) + "]"
+                                  + " vs " + opp_path + mode_tag + "[" + leaf_mode_name(leaf_m2, opp_model.has_val_head, opp_model.is_gen5) + "]")
                                  : ("A/B Match: BitLoop+Search vs BitLoop--no-search"))
-              << " (" << n_games << " games, 10 ECO pairs, Elo=" << elo
+              << " (" << n_games << " games, " << n_eco << " ECO pairs, Elo=" << elo
               << ", T_puct=" << kTpuct;
     if (fixed_nodes > 0) std::cout << ", fixed_nodes=" << fixed_nodes;
     std::cout << ", max " << max_plies << " plies) ===\n" << std::flush;
 
+    if (game_end < 0 || game_end > n_games) game_end = n_games;
+    game_start = std::max(0, std::min(game_start, game_end));
     ZobristTT tt_a(64), tt_b(64);
-    for (int g = 0; g < n_games; ++g) {
+    for (int g = game_start; g < game_end; ++g) {
         tt_a.clear();
         tt_b.clear();
         int pair_idx = g / 2;
-        const EcoOpening& eco = kEco[pair_idx % 10];
+        const EcoOpening& eco = kEco[pair_idx % n_eco];
         if (pair_idx != cached_pair) {
             cached_pair = pair_idx;
             pair_opening.clear();
@@ -2266,6 +2330,7 @@ static int run_match_ab(const std::string& model_path, int n_games, int elo,
             bool side_search = h2h ? h2h_search : use_search;
             uint64_t cur_h = board_hash(b);
             int rep_cnt = std::min(2, std::max(0, static_cast<int>(std::count(pos_history.begin(), pos_history.end(), cur_h)) - 1));
+            g_leaf_mode = use_search ? leaf_m1 : leaf_m2;
             SearchResult res = infer_position(use_search ? model : (h2h ? opp_model : model),
                                               b, last4, elo, 180.0, 180.0,
                                               side_search,
@@ -2314,9 +2379,9 @@ static int run_match_ab(const std::string& model_path, int n_games, int elo,
                 result = (!b.white_to_move == search_is_white) ? 1 : -1;
             }
         }
-        if (result > 0) ++wins;
-        else if (result < 0) ++losses;
-        else ++draws;
+        if (result > 0) { ++wins; if (search_is_white) ++ww; else ++bw; }
+        else if (result < 0) { ++losses; if (search_is_white) ++wl; else ++bl; }
+        else { ++draws; if (search_is_white) ++wd; else ++bd; }
         if (term == "MATE") {
             ++mates;
             if (printed_mates < 2) {
@@ -2348,10 +2413,24 @@ static int run_match_ab(const std::string& model_path, int n_games, int elo,
                   << " (" << term << ")\n" << std::flush;
     }
 
+    double tot_g = static_cast<double>(std::max(1, wins + draws + losses));
+    double p_hat = (wins + 0.5 * draws) / tot_g;
+    double var_s = (wins * (1.0 - p_hat) * (1.0 - p_hat) + draws * (0.5 - p_hat) * (0.5 - p_hat) + losses * p_hat * p_hat) / tot_g;
+    double se_p = std::sqrt(var_s / tot_g);
+    auto p_to_elo = [](double p) {
+        double pc = std::max(0.005, std::min(0.995, p));
+        return -400.0 * std::log10(1.0 / pc - 1.0);
+    };
+    double elo_hat = p_to_elo(p_hat);
+    double elo_lo = p_to_elo(p_hat - 1.96 * se_p);
+    double elo_hi = p_to_elo(p_hat + 1.96 * se_p);
     std::cout << std::fixed << std::setprecision(1);
     std::cout << "\n=== " << (h2h ? "H2H" : "A/B") << " Summary (" << (h2h ? "Model1" : "Search")
               << " perspective, Elo=" << elo << ") ===\n"
-              << "  W/D/L: " << wins << " / " << draws << " / " << losses << "\n"
+              << "  W/D/L: " << wins << " / " << draws << " / " << losses
+              << " (score=" << (100.0 * p_hat) << "%, Elo=" << std::showpos << elo_hat << std::noshowpos
+              << " [" << std::showpos << elo_lo << ", " << elo_hi << std::noshowpos << "] ±" << (0.5 * (elo_hi - elo_lo)) << ")\n"
+              << "  By color: White=" << ww << "/" << wd << "/" << wl << " | Black=" << bw << "/" << bd << "/" << bl << "\n"
               << "  Endings: MATE=" << mates << " STALE=" << stales << " 3-FOLD=" << threefolds
               << " 50MOVE=" << fifty << " INSUFF=" << insuff << " LIMIT=" << limits;
     if (limits > 0) std::cout << " (avg LIMIT mat_diff=" << std::showpos << (limit_mat_sum / limits) << std::noshowpos << ")";
@@ -2699,6 +2778,7 @@ int main(int argc, char** argv) {
             std::string a = argv[i];
             if (a == "--elo" && i + 1 < argc) elo = std::atoi(argv[++i]);
             else if (a == "--hash" && i + 1 < argc) hash_mb = static_cast<size_t>(std::max(1, std::atoi(argv[++i])));
+            else if (a == "--leaf-mode" && i + 1 < argc) g_leaf_mode = parse_leaf_mode(argv[++i]);
             else if (a == "--human-pacing") human_pacing = true;
             else if (a == "--search") enable_search = true;
             else if (a == "--no-search") enable_search = false;
@@ -2711,6 +2791,9 @@ int main(int argc, char** argv) {
         int elo = 2500;
         int32_t fixed_nodes = 0;
         int max_plies = 120;
+        int leaf_m1 = -1, leaf_m2 = -1;
+        int game_start = 0, game_end = -1;
+        bool has_m2 = false;
         bool h2h_search = true;
         for (int i = 3; i < argc; ++i) {
             std::string a = argv[i];
@@ -2718,11 +2801,16 @@ int main(int argc, char** argv) {
             else if (a == "--opp" && i + 1 < argc) opp_path = argv[++i];
             else if (a == "--fixed-nodes" && i + 1 < argc) fixed_nodes = std::max(0, std::atoi(argv[++i]));
             else if (a == "--max-plies" && i + 1 < argc) max_plies = std::max(10, std::atoi(argv[++i]));
+            else if (a == "--game-start" && i + 1 < argc) game_start = std::atoi(argv[++i]);
+            else if (a == "--game-end" && i + 1 < argc) game_end = std::atoi(argv[++i]);
+            else if (a == "--leaf-mode" && i + 1 < argc) leaf_m1 = parse_leaf_mode(argv[++i]);
+            else if (a == "--leaf-mode-opp" && i + 1 < argc) { leaf_m2 = parse_leaf_mode(argv[++i]); has_m2 = true; }
             else if (a == "--no-search") h2h_search = false;
             else if (a == "--search") h2h_search = true;
             else model_path = a;
         }
-        return run_match_ab(model_path, n_games, elo, opp_path, h2h_search, fixed_nodes, max_plies);
+        if (!has_m2) leaf_m2 = leaf_m1;
+        return run_match_ab(model_path, n_games, elo, opp_path, h2h_search, fixed_nodes, max_plies, leaf_m1, leaf_m2, game_start, game_end);
     }
     if (mode == "--predict-opp" && argc >= 3) {
         std::string model_path = argv[2];
